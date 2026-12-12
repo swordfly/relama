@@ -1,0 +1,14 @@
+# Build artifacts
+relama/target/
+relama/dist/
+
+# Personal tuning/review notes (not public)
+tuning/
+
+# Runtime files
+relama.log
+relama.log.1
+relama-tuner.json
+
+# System files
+.DS_Store

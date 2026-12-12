@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>relama · model hot-swap manager</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cg fill='none' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M6.7 6.7 A7.5 7.5 0 0 1 17.3 6.7' stroke='%2358a6ff'/%3E%3Cpath d='M17.3 17.3 A7.5 7.5 0 0 1 6.7 17.3' stroke='%233fb950'/%3E%3C/g%3E%3Cpath d='M0 -2.6 L3.6 0 L0 2.6 Z' fill='%2358a6ff' transform='translate(17.3 6.7) rotate(45)'/%3E%3Cpath d='M0 -2.6 L3.6 0 L0 2.6 Z' fill='%233fb950' transform='translate(6.7 17.3) rotate(-135)'/%3E%3Ccircle cx='19.5' cy='12' r='1.6' fill='%23d29922'/%3E%3Ccircle cx='4.5' cy='12' r='1.6' fill='%23d29922'/%3E%3Cpath d='M11.55 10.83Q11.29 10.5 10.99 10.24Q10.69 9.98 10.39 9.82L10.95 9.26Q11.38 9.6 11.68 9.91Q11.98 10.22 12.2 10.55Q12.41 10.87 12.57 11.23Q12.73 11.59 12.88 12.06Q13.12 12.81 13.37 13.32Q13.61 13.84 13.92 14.21Q14.23 14.59 14.63 14.85Q15.04 15.12 15.6 15.38Q15.35 15.6 15.21 15.77Q15.07 15.95 14.93 16.2Q14.43 15.85 14.06 15.52Q13.69 15.2 13.41 14.79Q13.12 14.37 12.88 13.82Q12.65 13.27 12.41 12.48Q12.27 12 12.02 11.54Q11.94 11.89 11.82 12.24Q11.71 12.59 11.58 12.92Q11.44 13.25 11.29 13.55Q11.14 13.86 10.98 14.1Q10.56 14.76 10.08 15.3Q9.59 15.84 9.12 16.19Q8.95 16 8.79 15.88Q8.63 15.76 8.4 15.67Q8.71 15.48 8.98 15.27Q9.25 15.07 9.49 14.83Q9.73 14.59 9.95 14.32Q10.18 14.05 10.39 13.71Q10.59 13.4 10.78 13.03Q10.97 12.65 11.12 12.27Q11.28 11.88 11.39 11.51Q11.5 11.14 11.55 10.83Z' fill='%23d29922' stroke='%23d29922' stroke-width='0.5' stroke-linejoin='round' transform='translate(0 -0.7)'/%3E%3C/svg%3E">
+<script>
+(function(){
+  var t;
+  try { t = localStorage.getItem('relama-theme'); } catch(e) {}
+  if (!t) t = (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t;
+})();
+</script>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --panel2: #1e222e;
+    --border: #2a2f3d;
+    --text: #e6e8ee;
+    --muted: #8b91a3;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --gold: #d29922;
+    --red: #f85149;
+    --blue: #58a6ff;
+    --gray: #6e7681;
+    --log-bg: #0b0d12;
+    --err-text: #ffa198;
+    --err-bg: rgba(248,81,73,.12);
+    --warn-bg: rgba(210,153,34,.13);
+  }
+  :root[data-theme="light"] {
+    --bg: #f6f8fa;
+    --panel: #ffffff;
+    --panel2: #e9edf2;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #57606a;
+    --green: #1a7f37;
+    --yellow: #9a6700;
+    --gold: #d29922;
+    --red: #cf222e;
+    --blue: #0969da;
+    --gray: #6e7781;
+    --log-bg: #ffffff;
+    --err-text: #a40e26;
+    --err-bg: rgba(207,34,46,.09);
+    --warn-bg: rgba(154,103,0,.11);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 14px; min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px;
+    padding: 14px 20px; border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { font-size: 17px; font-weight: 600; }
+  header h1 span { color: var(--blue); }
+  .badge-active {
+    background: rgba(63,185,80,.12); color: var(--green);
+    border: 1px solid rgba(63,185,80,.4);
+    padding: 3px 10px; border-radius: 20px; font-size: 12px;
+  }
+  .spacer { flex: 1; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background: var(--green); margin-right:6px; }
+  .dot.err { background: var(--red); }
+  main { display: grid; grid-template-columns: minmax(340px, 420px) 1fr; gap: 14px; padding: 14px 20px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; overflow: hidden;
+  }
+  .card h2 {
+    font-size: 13px; font-weight: 600; color: var(--muted);
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .model {
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
+    cursor: pointer; transition: background .15s;
+  }
+  .model:last-child { border-bottom: none; }
+  .model:hover { background: var(--panel2); }
+  .model.selected { background: var(--panel2); box-shadow: inset 3px 0 0 var(--blue); }
+  .model-top { display: flex; align-items: center; gap: 8px; }
+  .model-name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .model-id { color: var(--muted); font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  .st {
+    font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 600;
+  }
+  .st-running  { background: rgba(63,185,80,.15);  color: var(--green); }
+  .st-starting { background: rgba(210,153,34,.15); color: var(--yellow); animation: pulse 1.2s infinite; }
+  .st-stopped  { background: rgba(110,118,129,.15); color: var(--gray); }
+  .st-failed   { background: rgba(248,81,73,.15);  color: var(--red); }
+  @keyframes pulse { 50% { opacity: .5; } }
+  .model-meta { color: var(--muted); font-size: 12px; margin-top: 6px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .model-err { color: var(--red); font-size: 12px; margin-top: 6px; }
+  .model-actions { margin-top: 8px; display: flex; gap: 8px; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    padding: 5px 14px; border-radius: 6px; cursor: pointer; font-size: 12px;
+  }
+  button:hover { border-color: var(--blue); color: var(--blue); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: rgba(88,166,255,.12); border-color: rgba(88,166,255,.4); color: var(--blue); }
+  #logwrap { display: flex; flex-direction: column; height: calc(100vh - 110px); min-height: 420px; }
+  #logtitle { display:flex; align-items:center; gap:8px; }
+  #followbox { margin-left: auto; display:flex; align-items:center; gap:5px; font-weight:400; font-size:12px; color:var(--muted); cursor:pointer; }
+  #logs {
+    flex: 1; overflow-y: auto; padding: 10px 14px;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all;
+    background: var(--log-bg);
+  }
+  .ll { color: var(--text); }
+  .ll.err { color: var(--err-text); background: var(--err-bg); font-weight: 600; }
+  .ll.warn { color: var(--yellow); background: var(--warn-bg); }
+  .ll.sys { color: var(--blue); }
+  .ll.ok { color: var(--green); }
+  .lt { color: var(--gray); margin-right: 8px; }
+  #toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 8px 18px; border-radius: 8px; font-size: 13px;
+    opacity: 0; transition: opacity .3s; pointer-events: none; z-index: 99;
+  }
+  #toast.show { opacity: 1; }
+  #toast.err { border-color: var(--red); color: var(--red); }
+  /* Smart Params modal */
+  #overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 50;
+    display: none; align-items: flex-start; justify-content: center;
+    overflow-y: auto; padding: 40px 16px;
+  }
+  #overlay.show { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: 100%; max-width: 720px; padding: 18px 20px;
+  }
+  .modal h3 { font-size: 15px; margin-bottom: 4px; }
+  .modal .sub { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+  .est-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px; margin-bottom: 14px;
+  }
+  .est-item {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-size: 12px;
+  }
+  .est-item b { display: block; font-size: 15px; margin-top: 2px; font-family: ui-monospace, Consolas, monospace; }
+  .sug {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    margin-bottom: 8px; font-size: 13px; display: flex; gap: 10px; align-items: flex-start;
+  }
+  .sug input { margin-top: 3px; }
+  .sug .flag { font-family: ui-monospace, Consolas, monospace; font-weight: 600; }
+  .sug .val { font-family: ui-monospace, Consolas, monospace; }
+  .sug .from { color: var(--muted); text-decoration: line-through; }
+  .sug .to { color: var(--green); }
+  .sug .reason { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .imp { font-size: 11px; padding: 1px 7px; border-radius: 9px; font-weight: 600; white-space: nowrap; }
+  .imp-critical { background: rgba(248,81,73,.15); color: var(--red); }
+  .imp-advice { background: rgba(210,153,34,.15); color: var(--yellow); }
+  .imp-info { background: rgba(88,166,255,.13); color: var(--blue); }
+  .cmdpre {
+    background: var(--log-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+    white-space: pre-wrap; word-break: break-all; margin: 10px 0; max-height: 180px; overflow-y: auto;
+  }
+  .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+  .basecmp { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><svg width="20" height="20" viewBox="0 0 24 24" style="vertical-align:-4px;margin-right:3px" aria-hidden="true"><g fill="none" stroke-width="2.4" stroke-linecap="round"><path d="M6.7 6.7 A7.5 7.5 0 0 1 17.3 6.7" stroke="var(--blue)"/><path d="M17.3 17.3 A7.5 7.5 0 0 1 6.7 17.3" stroke="var(--green)"/></g><path d="M0 -2.6 L3.6 0 L0 2.6 Z" fill="var(--blue)" transform="translate(17.3 6.7) rotate(45)"/><path d="M0 -2.6 L3.6 0 L0 2.6 Z" fill="var(--green)" transform="translate(6.7 17.3) rotate(-135)"/><circle cx="19.5" cy="12" r="1.6" fill="var(--gold)"/><circle cx="4.5" cy="12" r="1.6" fill="var(--gold)"/><path d="M11.55 10.83Q11.29 10.5 10.99 10.24Q10.69 9.98 10.39 9.82L10.95 9.26Q11.38 9.6 11.68 9.91Q11.98 10.22 12.2 10.55Q12.41 10.87 12.57 11.23Q12.73 11.59 12.88 12.06Q13.12 12.81 13.37 13.32Q13.61 13.84 13.92 14.21Q14.23 14.59 14.63 14.85Q15.04 15.12 15.6 15.38Q15.35 15.6 15.21 15.77Q15.07 15.95 14.93 16.2Q14.43 15.85 14.06 15.52Q13.69 15.2 13.41 14.79Q13.12 14.37 12.88 13.82Q12.65 13.27 12.41 12.48Q12.27 12 12.02 11.54Q11.94 11.89 11.82 12.24Q11.71 12.59 11.58 12.92Q11.44 13.25 11.29 13.55Q11.14 13.86 10.98 14.1Q10.56 14.76 10.08 15.3Q9.59 15.84 9.12 16.19Q8.95 16 8.79 15.88Q8.63 15.76 8.4 15.67Q8.71 15.48 8.98 15.27Q9.25 15.07 9.49 14.83Q9.73 14.59 9.95 14.32Q10.18 14.05 10.39 13.71Q10.59 13.4 10.78 13.03Q10.97 12.65 11.12 12.27Q11.28 11.88 11.39 11.51Q11.5 11.14 11.55 10.83Z" fill="var(--gold)" stroke="var(--gold)" stroke-width="0.5" stroke-linejoin="round" transform="translate(0 -0.7)"/></svg>re<span>lama</span></h1>
+  <div id="active-badge" class="badge-active" style="display:none"></div>
+  <div id="gpu-badge" style="display:none;color:var(--muted);font-size:12px;font-family:ui-monospace,Consolas,monospace"></div>
+  <div class="spacer"></div>
+  <button id="lang-btn" onclick="toggleLang()" data-i18n-title="lang_title" style="padding:4px 10px">EN</button>
+  <button id="theme-btn" onclick="toggleTheme()" title="Toggle dark/light theme" data-i18n-title="theme_title" style="padding:4px 10px">🌙</button>
+  <div><span class="dot" id="poll-dot"></span><span id="poll-text" data-i18n="connecting" style="color:var(--muted);font-size:12px">Connecting…</span></div>
+</header>
+
+<main>
+  <section class="card">
+    <h2><span data-i18n="models">Models</span> <span style="font-weight:400" id="model-count"></span></h2>
+    <div id="models"><span data-i18n="loading">Loading…</span></div>
+  </section>
+
+  <section class="card" id="logwrap">
+    <h2 id="logtitle">
+      <span data-i18n="logs">Logs</span> · <span id="log-model" style="color:var(--blue)">—</span>
+      <label id="followbox"><input type="checkbox" id="follow" checked> <span data-i18n="auto_scroll">Auto-scroll</span></label>
+    </h2>
+    <div id="logs"><span style="color:var(--muted)" data-i18n="no_model_selected">Select a model on the left to view its logs</span></div>
+  </section>
+</main>
+
+<div id="toast"></div>
+<div id="overlay" onclick="if(event.target===this)closeSuggest()">
+  <div class="modal" id="suggest-modal"></div>
+</div>
+
+<script>
+let state = null;
+let selected = null;      // currently selected model whose logs are shown
+let pending = new Set();  // models with an operation in flight (activation can take a while)
+
+const $ = id => document.getElementById(id);
+
+// ── i18n: dictionary-based localization; en is the default, zh is auto-detected from the
+//    browser language, and the header button toggles manually (choice persisted in
+//    localStorage, same pattern as the theme toggle) ──
+const I18N = {
+  en: {
+    doc_title: 'relama · model hot-swap manager',
+    theme_title: 'Toggle dark/light theme',
+    lang_title: 'Switch interface language',
+    models: 'Models',
+    loading: 'Loading…',
+    logs: 'Logs',
+    auto_scroll: 'Auto-scroll',
+    no_model_selected: 'Select a model on the left to view its logs',
+    connecting: 'Connecting…',
+    connected: 'Connected · {time}',
+    conn_lost: 'Connection lost, retrying…',
+    st_running: 'Running',
+    st_starting: 'Starting',
+    st_stopped: 'Stopped',
+    st_failed: 'Failed',
+    working: 'Working…',
+    stop: 'Stop',
+    activate: 'Activate',
+    smart_params: '⚡ Smart Params',
+    smart_params_title: 'Suggest optimal launch parameters based on hardware and model',
+    port: 'Port {n}',
+    up: 'Up {t}',
+    loaded: 'Loaded {t}s',
+    active_now: '● Active now',
+    current: 'Current: {name}',
+    perf_prompt: 'Prompt {n} tok/s',
+    perf_decode: 'Decode {n} tok/s',
+    perf_avg: '(avg {n})',
+    perf_tokens: '({a}→{b} tok)',
+    perf_spec: 'Speculative accept rate {n}%',
+    perf_avg_len: 'avg len {n}',
+    gpu_peak: 'peak {n}',
+    gpu_util: 'Util {n}%',
+    gpu_vram: 'VRAM {m}',
+    gpu_power: 'Power {n} W',
+    gpu_available: 'available',
+    model_activated: 'Model {id} activated',
+    activation_failed: 'Activation failed: {err}',
+    model_stopped: 'Model {id} stopped',
+    stop_failed: 'Stop failed: {err}',
+    http_err: 'HTTP {n}',
+    analyzing: 'Analyzing model and hardware…',
+    close: 'Close',
+    arch_line: 'Arch {arch} · Quant {q} · {n} layers · GQA {a}/{b}',
+    moe: ' · MoE experts {n}',
+    est_weight: 'Model weights',
+    est_vram_free: 'VRAM free',
+    est_kv: 'KV per token',
+    est_max_ctx: 'Max context',
+    est_model_ctx: 'Model context',
+    proven: '✅ Measured on this machine: this parameter combination loaded successfully and completed generation ({time}). When static estimates are conservative, measurements take precedence; critical-level shrink suggestions are suppressed.',
+    baseline_prefix: 'Baseline since last applied parameters: ',
+    no_record: 'no record',
+    current_meas: '; current measurement {n} tok/s',
+    applied_at: ' · Applied at {time}',
+    no_changes: '✓ Current parameters are already the recommended configuration; no changes needed',
+    imp_critical: 'Critical',
+    imp_advice: 'Advice',
+    imp_info: 'Info',
+    no_value: '(no value)',
+    info_only: '(info only)',
+    cmd_preview: 'Launch command after applying:',
+    copy_cmd: 'Copy command',
+    apply_selected: 'Apply selected',
+    copied: 'Command copied',
+    copy_failed: 'Copy failed',
+    no_sug_selected: 'No suggestions selected',
+    confirm_apply: 'Write the {n} selected parameters to relama.yaml.\nThe running model will be stopped; changes take effect on the next start. Continue?',
+    applied: 'Applied',
+    apply_failed: 'Apply failed: {err}',
+  },
+  zh: {
+    doc_title: 'relama · 模型热切换管理器',
+    theme_title: '切换深色/浅色主题',
+    lang_title: '切换界面语言',
+    models: '模型',
+    loading: '加载中…',
+    logs: '日志',
+    auto_scroll: '自动滚动',
+    no_model_selected: '在左侧选择一个模型查看其日志',
+    connecting: '连接中…',
+    connected: '已连接 · {time}',
+    conn_lost: '连接断开，重试中…',
+    st_running: '运行中',
+    st_starting: '启动中',
+    st_stopped: '已停止',
+    st_failed: '失败',
+    working: '处理中…',
+    stop: '停止',
+    activate: '激活',
+    smart_params: '⚡ 智能参数',
+    smart_params_title: '根据硬件与模型推荐最优启动参数',
+    port: '端口 {n}',
+    up: '已运行 {t}',
+    loaded: '加载 {t}s',
+    active_now: '● 当前活跃',
+    current: '当前: {name}',
+    perf_prompt: '预填充 {n} tok/s',
+    perf_decode: '解码 {n} tok/s',
+    perf_avg: '(均 {n})',
+    perf_tokens: '({a}→{b} token)',
+    perf_spec: '投机接受率 {n}%',
+    perf_avg_len: '平均长度 {n}',
+    gpu_peak: '峰值 {n}',
+    gpu_util: '利用率 {n}%',
+    gpu_vram: '显存 {m}',
+    gpu_power: '功耗 {n} W',
+    gpu_available: '可用',
+    model_activated: '模型 {id} 已激活',
+    activation_failed: '激活失败: {err}',
+    model_stopped: '模型 {id} 已停止',
+    stop_failed: '停止失败: {err}',
+    http_err: 'HTTP {n}',
+    analyzing: '正在分析模型与硬件…',
+    close: '关闭',
+    arch_line: '架构 {arch} · 量化 {q} · {n} 层 · GQA {a}/{b}',
+    moe: ' · MoE 专家 {n}',
+    est_weight: '模型权重',
+    est_vram_free: '空闲显存',
+    est_kv: '每 token KV',
+    est_max_ctx: '最大上下文',
+    est_model_ctx: '模型上下文',
+    proven: '✅ 本机实测：该参数组合曾成功加载并完成生成（{time}）。静态估算偏保守时以实测为准；critical 级缩减建议已抑制。',
+    baseline_prefix: '自上次应用参数以来的基线: ',
+    no_record: '无记录',
+    current_meas: '; 当前实测 {n} tok/s',
+    applied_at: ' · 应用于 {time}',
+    no_changes: '✓ 当前参数已是推荐配置，无需改动',
+    imp_critical: '关键',
+    imp_advice: '建议',
+    imp_info: '信息',
+    no_value: '(无值)',
+    info_only: '(仅信息)',
+    cmd_preview: '应用后的启动命令:',
+    copy_cmd: '复制命令',
+    apply_selected: '应用选中项',
+    copied: '命令已复制',
+    copy_failed: '复制失败',
+    no_sug_selected: '未选中任何建议',
+    confirm_apply: '将选中的 {n} 个参数写入 relama.yaml。\n运行中的模型会被停止，改动将在下次启动时生效。继续？',
+    applied: '已应用',
+    apply_failed: '应用失败: {err}',
+  },
+};
+
+let lang = (() => {
+  try { const l = localStorage.getItem('relama-lang'); if (l === 'en' || l === 'zh') return l; } catch (e) {}
+  return /^zh\b/i.test(navigator.language || '') ? 'zh' : 'en';
+})();
+
+function t(key, params) {
+  let s = (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+  if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => (k in params ? params[k] : m));
+  return s;
+}
+// Keys that only exist for known values (model states, impact levels); unknown values stay untranslated
+function tr(key, fallback) { return I18N.en[key] ? t(key) : fallback; }
+
+function applyI18n() {
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+  document.title = t('doc_title');
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll('[data-i18n-title]').forEach(el => { el.title = t(el.dataset.i18nTitle); });
+  $('lang-btn').textContent = lang === 'zh' ? '中文' : 'EN';
+  render();
+  if (sugState && $('overlay').classList.contains('show')) renderSuggest();
+}
+function toggleLang() {
+  lang = lang === 'zh' ? 'en' : 'zh';
+  try { localStorage.setItem('relama-lang', lang); } catch (e) {}
+  applyI18n();
+}
+
+function toast(msg, isErr) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'show' + (isErr ? ' err' : '');
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.className = '', 2500);
+}
+
+function fmtUptime(s) {
+  if (s == null) return '';
+  if (lang === 'zh') {
+    if (s < 60) return s + '秒';
+    if (s < 3600) return Math.floor(s/60) + '分' + (s%60) + '秒';
+    return Math.floor(s/3600) + '小时' + Math.floor((s%3600)/60) + '分';
+  }
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm' + (s%60) + 's';
+  return Math.floor(s/3600) + 'h' + Math.floor((s%3600)/60) + 'm';
+}
+
+function fmtPerf(p) {
+  let s = '';
+  if (p.prompt_tps != null) s += t('perf_prompt', { n: p.prompt_tps.toFixed(0) });
+  if (p.decode_tps != null) {
+    s += (s ? ' · ' : '') + t('perf_decode', { n: p.decode_tps.toFixed(1) });
+    if (p.decode_tps_ema != null) s += ' ' + t('perf_avg', { n: p.decode_tps_ema.toFixed(1) });
+  }
+  if (p.prompt_tokens != null && p.completion_tokens != null)
+    s += ' ' + t('perf_tokens', { a: p.prompt_tokens, b: p.completion_tokens });
+  if (p.draft_acceptance != null) {
+    s += ' · ' + t('perf_spec', { n: (p.draft_acceptance * 100).toFixed(1) })
+      + (p.draft_mean_len != null ? ' ' + t('perf_avg_len', { n: p.draft_mean_len.toFixed(2) }) : '');
+  }
+  return s;
+}
+
+function renderGpu() {
+  const g = $('gpu-badge');
+  if (!state || !state.gpu) { g.style.display = 'none'; return; }
+  g.style.display = '';
+  const d = state.gpu;
+  const parts = [];
+  if (d.temp_c != null) {
+    parts.push(d.temp_c.toFixed(0) + '°C' + (d.peak_temp_c != null && d.peak_temp_c > d.temp_c ? ' ' + t('gpu_peak', { n: d.peak_temp_c.toFixed(0) }) : ''));
+  }
+  if (d.util_pct != null) parts.push(t('gpu_util', { n: d.util_pct }));
+  if (d.mem_used_mb != null) {
+    let mem = (d.mem_used_mb / 1024).toFixed(1) + ' GB';
+    if (d.mem_total_mb) mem += '/' + (d.mem_total_mb / 1024).toFixed(1) + ' GB';
+    if (d.peak_mem_used_mb != null && d.peak_mem_used_mb > d.mem_used_mb)
+      mem += ' ' + t('gpu_peak', { n: (d.peak_mem_used_mb / 1024).toFixed(1) });
+    parts.push(t('gpu_vram', { m: mem }));
+  }
+  if (d.power_draw_w != null) {
+    parts.push(t('gpu_power', { n: d.power_draw_w.toFixed(0) }) + (d.power_limit_w ? '/' + d.power_limit_w.toFixed(0) : ''));
+  }
+  g.textContent = 'GPU ' + (parts.length ? parts.join(' · ') : t('gpu_available'));
+}
+
+function render() {
+  if (!state) return;
+  const box = $('models');
+  // remember the scroll position
+  const scrollTop = box.scrollTop;
+  let html = '';
+  for (const m of state.models) {
+    const sel = (selected === m.id) ? ' selected' : '';
+    const busy = pending.has(m.id);
+    let actions = '';
+    if (busy) {
+      actions = '<button disabled>' + t('working') + '</button>';
+    } else if (m.state === 'running' && m.active) {
+      actions = '<button onclick="doStop(\'' + m.id + '\')">' + t('stop') + '</button>';
+    } else {
+      actions = '<button class="primary" onclick="doActivate(\'' + m.id + '\')">' + t('activate') + '</button>'
+              + (m.state === 'running' ? ' <button onclick="doStop(\'' + m.id + '\')">' + t('stop') + '</button>' : '')
+              + (m.state === 'failed' || m.state === 'running' ? '' : '');
+    }
+    actions += ' <button onclick="openSuggest(\'' + m.id + '\')" title="' + esc(t('smart_params_title')) + '">' + t('smart_params') + '</button>';
+    html += `<div class="model${sel}" onclick="selectModel('${m.id}')">
+      <div class="model-top">
+        <span class="model-name">${esc(m.name)}</span>
+        <span class="st st-${m.state}">${tr('st_' + m.state, m.state)}</span>
+      </div>
+      <div class="model-meta">
+        <span class="model-id">${esc(m.id)}</span>
+        ${m.port ? '<span>' + t('port', { n: m.port }) + '</span>' : ''}
+        ${m.uptime_secs != null ? '<span>' + t('up', { t: fmtUptime(m.uptime_secs) }) + '</span>' : ''}
+        ${m.load_secs != null ? '<span>' + t('loaded', { t: m.load_secs.toFixed(1) }) + '</span>' : ''}
+        ${m.active ? '<span style="color:var(--green)">' + t('active_now') + '</span>' : ''}
+      </div>
+      ${m.perf ? '<div class="model-meta" style="margin-top:4px"><span style="color:var(--yellow)">⚡ ' + fmtPerf(m.perf) + '</span></div>' : ''}
+      ${m.last_error ? '<div class="model-err">⚠ ' + esc(m.last_error) + '</div>' : ''}
+      <div class="model-actions">${actions}</div>
+    </div>`;
+  }
+  box.innerHTML = html;
+  box.scrollTop = scrollTop;
+  $('model-count').textContent = '(' + state.models.length + ')';
+
+  renderGpu();
+
+  const badge = $('active-badge');
+  if (state.active) {
+    const m = state.models.find(x => x.id === state.active);
+    badge.style.display = '';
+    badge.textContent = t('current', { name: m ? m.name : state.active });
+  } else {
+    badge.style.display = 'none';
+  }
+  $('poll-dot').className = 'dot';
+  $('poll-text').textContent = t('connected', { time: new Date().toLocaleTimeString() });
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function selectModel(id) {
+  selected = id;
+  $('log-model').textContent = id;
+  $('logs').innerHTML = '';
+  refreshModels();
+  watchLogs();
+}
+
+async function doActivate(id) {
+  pending.add(id); refreshModels();
+  selected = id; $('log-model').textContent = id;
+  try {
+    const r = await fetch('/api/models/' + encodeURIComponent(id) + '/activate', { method: 'POST' });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || t('http_err', { n: r.status }));
+    toast(t('model_activated', { id }));
+  } catch (e) {
+    toast(t('activation_failed', { err: e.message }), true);
+  }
+  pending.delete(id); refreshModels();
+}
+
+async function doStop(id) {
+  pending.add(id); refreshModels();
+  try {
+    const r = await fetch('/api/models/' + encodeURIComponent(id) + '/stop', { method: 'POST' });
+    if (!r.ok) throw new Error(t('http_err', { n: r.status }));
+    toast(t('model_stopped', { id }));
+  } catch (e) {
+    toast(t('stop_failed', { err: e.message }), true);
+  }
+  pending.delete(id); refreshModels();
+}
+
+async function refreshModels() {
+  try {
+    const r = await fetch('/api/state');
+    state = await r.json();
+    // default to the active model (if none selected yet)
+    if (selected == null && state.active) {
+      selectModel(state.active); // also updates the header and wires up the log stream
+      return;
+    }
+    render();
+  } catch (e) {
+    $('poll-dot').className = 'dot err';
+    $('poll-text').textContent = t('conn_lost');
+  }
+}
+
+function fmtTs(t) {
+  const d = new Date(t * 1000);
+  return d.toTimeString().slice(0, 8);
+}
+
+// Logs: live SSE push (/api/logs/stream/{id}); falls back to 2s polling on failure
+let logEs = null;
+let logPollTimer = null;
+
+function watchLogs() {
+  if (logEs) { logEs.close(); logEs = null; }
+  if (logPollTimer) { clearInterval(logPollTimer); logPollTimer = null; }
+  if (!selected) return;
+  if (typeof EventSource === 'undefined') { startLogPoll(); return; }
+  $('logs').innerHTML = '';
+  logEs = new EventSource('/api/logs/stream/' + encodeURIComponent(selected));
+  logEs.onmessage = (ev) => {
+    try { appendLog(JSON.parse(ev.data)); } catch (e) {}
+  };
+  logEs.onerror = () => {
+    // connection fully failed (EventSource auto-reconnects; this is the fallback to polling)
+    if (logEs && logEs.readyState === EventSource.CLOSED) {
+      logEs = null;
+      startLogPoll();
+    }
+  };
+}
+
+function startLogPoll() {
+  if (logPollTimer || !selected) return;
+  logPollTimer = setInterval(async () => {
+    try {
+      const r = await fetch('/api/logs/' + encodeURIComponent(selected) + '?tail=500');
+      const j = await r.json();
+      const box = $('logs');
+      box.innerHTML = '';
+      for (const l of (j.lines || [])) appendLog(l, true);
+    } catch (e) { /* ignore */ }
+  }, 2000);
+}
+
+// Log level coloring: error/warning keyword detection; err/warn lines get a background and a symbol, identifiable at a glance
+const RE_ERR  = /\berror|\bfailed\b|\bfatal\b|exception|\bpanic\b|traceback|cuHAL|segfault|aborted|could not|cannot |unable to|no such file/i;
+const RE_WARN = /\bwarn(ing)?\b|deprecated|unsupported|not supported|falling back|fallback|disabled|ignoring|skipping/i;
+// llama.cpp log format: [err] 0.01.861.132 I srv  label: content
+// It writes every level to stderr, so "from stderr" must not mean "red"; color by the level character instead
+const RE_LLAMA_LVL = /^(?:\[err\] )?\d+\.\d+\.\d+\.\d+ ([IWE]) /;
+function logCls(line, isErrStream) {
+  if (line.startsWith('[relama]')) return 'sys';
+  const ll = line.match(RE_LLAMA_LVL);
+  if (ll) {
+    if (ll[1] === 'E') return 'err';
+    if (ll[1] === 'W') return 'warn';
+    if (/\bready\b|loaded in|listening on/i.test(line)) return 'ok';
+    return '';                            // I-level info lines are not colored
+  }
+  if (RE_ERR.test(line)) return 'err';
+  if (RE_WARN.test(line)) return 'warn';
+  if (isErrStream) return 'err';          // stderr with no clear signature → still marked as error
+  if (/\bready\b|loaded in|listening on/i.test(line)) return 'ok';
+  return '';
+}
+function appendLog(l, clearFirst) {
+  const box = $('logs');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  if (clearFirst) box.innerHTML = '';
+  if (!box.childElementCount) box.innerHTML = '';
+  const isErrStream = l.line.startsWith('[err]');
+  const cls = logCls(l.line, isErrStream);
+  const mark = cls === 'err' ? '✖ ' : cls === 'warn' ? '⚠ ' : '';
+  box.insertAdjacentHTML('beforeend',
+    `<div class="ll ${cls}"><span class="lt">${fmtTs(l.t)}</span>${mark}${esc(l.line.replace(/^\[err\] /, ''))}</div>`);
+  while (box.childElementCount > 3000) box.removeChild(box.firstChild);
+  if ($('follow').checked || atBottom || clearFirst) box.scrollTop = box.scrollHeight;
+}
+
+// ── Smart Params (one-click launch-parameter optimization) ──
+let sugState = null;   // current modal data
+let sugModel = null;
+
+async function openSuggest(id) {
+  sugModel = id;
+  $('suggest-modal').innerHTML = '<h3>' + t('smart_params') + ' · ' + esc(id) + '</h3><div class="sub">' + t('analyzing') + '</div>';
+  $('overlay').classList.add('show');
+  try {
+    const r = await fetch('/api/models/' + encodeURIComponent(id) + '/suggest');
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || t('http_err', { n: r.status }));
+    sugState = j;
+    renderSuggest();
+  } catch (e) {
+    $('suggest-modal').innerHTML = '<h3>' + t('smart_params') + '</h3><div class="sub" style="color:var(--red)">' + esc(e.message) + '</div>'
+      + '<div class="modal-actions"><button onclick="closeSuggest()">' + t('close') + '</button></div>';
+  }
+}
+
+function closeSuggest() {
+  $('overlay').classList.remove('show');
+  sugState = null;
+}
+
+function renderSuggest() {
+  const j = sugState;
+  const g = j.gguf, hw = j.hardware, est = j.estimate;
+  let html = '<h3>' + t('smart_params') + ' · ' + esc(j.model) + '</h3>'
+    + '<div class="sub">' + t('arch_line', {
+        arch: esc(g.architecture), q: esc(g.quant_name), n: g.block_count,
+        a: g.head_count, b: g.head_count_kv })
+    + (g.expert_count ? t('moe', { n: g.expert_count }) : '') + '</div>';
+
+  // Estimate overview
+  html += '<div class="est-grid">';
+  const item = (k, v, warn) =>
+    '<div class="est-item">' + k + '<b' + (warn ? ' style="color:var(--red)"' : '') + '>' + v + '</b></div>';
+  html += item(t('est_weight'), est.weight_gib.toFixed(1) + ' GiB');
+  if (hw.vram_free_mb != null) {
+    html += item(t('est_vram_free'), (hw.vram_free_mb / 1024).toFixed(1) + ' GiB');
+  }
+  html += item(t('est_kv'), est.kv_per_token_kib < 1024
+    ? est.kv_per_token_kib.toFixed(1) + ' KiB'
+    : (est.kv_per_token_kib / 1024).toFixed(2) + ' MiB');
+  html += item(t('est_max_ctx'), est.max_ctx.toLocaleString(), est.max_ctx < g.context_length);
+  html += item(t('est_model_ctx'), g.context_length.toLocaleString());
+  html += '</div>';
+
+  // Measured-feedback loop: this machine successfully ran the current parameter combination
+  if (est.proven_at != null) {
+    html += '<div class="basecmp" style="color:var(--green)">'
+      + esc(t('proven', { time: new Date(est.proven_at * 1000).toLocaleString() })) + '</div>';
+  }
+
+  // Phase 3: baseline comparison
+  if (j.baseline && (j.baseline.decode_tps != null || j.current_perf)) {
+    const b = j.baseline, p = j.current_perf || {};
+    let s = t('baseline_prefix');
+    s += b.decode_tps != null ? t('perf_decode', { n: b.decode_tps.toFixed(1) }) : t('no_record');
+    if (p.decode_tps != null) {
+      const d = b.decode_tps != null ? p.decode_tps - b.decode_tps : null;
+      s += t('current_meas', { n: p.decode_tps.toFixed(1) })
+        + (d != null ? ' (' + (d >= 0 ? '+' : '') + d.toFixed(1) + ')' : '');
+    }
+    s += t('applied_at', { time: new Date(b.applied_at * 1000).toLocaleString() });
+    html += '<div class="basecmp">📊 ' + esc(s) + '</div>';
+  }
+
+  // Suggestion list
+  if (!j.suggestions.length) {
+    html += '<div class="sub" style="color:var(--green)">' + t('no_changes') + '</div>';
+  } else {
+    j.suggestions.forEach((s, i) => {
+      const selectable = s.recommended !== '';
+      const checked = selectable && s.changed !== false ? ' checked' : '';
+      html += '<label class="sug"' + (selectable ? '' : ' style="opacity:.75"') + '>'
+        + (selectable ? '<input type="checkbox" data-flag="' + esc(s.flag) + '"' + checked + '>' : '<input type="checkbox" disabled>')
+        + '<div style="flex:1">'
+        + '<div><span class="imp imp-' + s.impact + '">' + tr('imp_' + s.impact, s.impact) + '</span> '
+        + '<span class="flag">-' + esc(s.flag) + '</span> '
+        + (s.current != null
+            ? '<span class="val from">' + esc(s.current || t('no_value')) + '</span> → '
+            : '')
+        + (s.recommended !== '' ? '<span class="val to">' + esc(s.recommended) + '</span>' : t('info_only'))
+        + '</div><div class="reason">' + esc(s.reason) + '</div></div></label>';
+    });
+  }
+
+  // New command preview
+  html += '<div class="sub" style="margin-bottom:2px">' + t('cmd_preview') + '</div>'
+    + '<div class="cmdpre" id="cmd-pre">' + esc(j.new_cmd.join('\n')) + '</div>'
+    + '<div class="modal-actions">'
+    + '<button onclick="copyCmd()">' + t('copy_cmd') + '</button>'
+    + '<button onclick="closeSuggest()">' + t('close') + '</button>'
+    + '<button class="primary" onclick="doApplySuggest()">' + t('apply_selected') + '</button>'
+    + '</div>';
+  $('suggest-modal').innerHTML = html;
+}
+
+function copyCmd() {
+  if (!sugState) return;
+  const text = sugState.new_cmd.join(' ');
+  navigator.clipboard.writeText(text).then(
+    () => toast(t('copied')),
+    () => toast(t('copy_failed'), true)
+  );
+}
+
+async function doApplySuggest() {
+  if (!sugState || !sugModel) return;
+  const flags = [...document.querySelectorAll('#suggest-modal input[data-flag]:checked')]
+    .map(el => el.dataset.flag);
+  if (!flags.length) { toast(t('no_sug_selected'), true); return; }
+  if (!confirm(t('confirm_apply', { n: flags.length }))) return;
+  try {
+    const r = await fetch('/api/models/' + encodeURIComponent(sugModel) + '/apply-suggest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ selected: flags }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || t('http_err', { n: r.status }));
+    toast(j.message || t('applied'));
+    closeSuggest();
+    refreshModels();
+  } catch (e) {
+    toast(t('apply_failed', { err: e.message }), true);
+  }
+}
+
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('relama-theme', t); } catch (e) {}
+  $('theme-btn').textContent = t === 'dark' ? '🌙' : '☀️';
+}
+function toggleTheme() {
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+}
+applyTheme(document.documentElement.dataset.theme || 'dark');
+applyI18n();
+
+refreshModels();
+setInterval(refreshModels, 2000);
+watchLogs();
+</script>
+</body>
+</html>

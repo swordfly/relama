@@ -1,0 +1,124 @@
+# Relama configuration example
+#
+# Relama is a hot-swap proxy for llama-server. It runs multiple models on one GPU.
+# One YAML file defines all models. A client request carries a "model" field.
+# Relama stops the current model, starts the target model, and forwards the request.
+#
+# Replace the example model paths with your own.
+#
+# Quick start (Windows):
+#   1. Place relama.exe and relama.yaml in the same directory.
+#   2. Put llama-server in your PATH, or in the same directory as relama.exe.
+#   3. Double-click relama.exe. It reads relama.yaml and opens the Web UI.
+#   4. Open http://<host>:8081/ui in a browser.
+#
+# Client setup: keep the same host and port (host:8081). Set the "model" field
+# in the request body to a model id or alias defined below. Relama hot-swaps to
+# that model on each request. The client address does not change.
+
+# ============================================================
+# Relama server settings
+# Priority: command-line args > this file > built-in defaults.
+# Restart Relama to apply changes to this section.
+# ============================================================
+server:
+  listen: 0.0.0.0:8081    # Listen address. Use 127.0.0.1:8081 to block LAN access.
+  logFile: relama.log     # Relama's own log file (relative to the working directory). Set "off" to disable.
+  openBrowser: true       # Open the default browser to the Web UI on startup.
+
+# Log verbosity: error, warn, info, debug. Default: info.
+logLevel: info
+
+# Seconds to wait for a model to pass the health check. Default: 120.
+# Raise this for large models that load slowly (e.g., 600 for 35B-class models).
+healthCheckTimeout: 600
+
+# API key protection. Off by default (LAN access needs no key).
+# To enable, uncomment the lines below. Clients must send "Authorization: Bearer <key>"
+# or "x-api-key: <key>" with every request.
+# apiKeys:
+#   - "sk-your-secret-key"
+
+# Idle unload. Stop the current model after N idle seconds to free GPU memory.
+# 0 (default) = never auto-unload. Set a value like 300 to unload after 5 idle minutes.
+globalTTL: 0
+
+# Preload models on startup. Relama starts them in order. The last model stays active.
+# This avoids waiting for the first request to load a model.
+hooks:
+  onStartup:
+    preload:
+      - qwen4
+
+# ============================================================
+# Model definitions
+# Each key under "models" is a model id. Clients set the "model"
+# field in the request body to this id (or to an alias).
+# ============================================================
+models:
+
+  # --- Example 1: Qwen4-35B-A3B (MoE), tuned for a 16 GB GPU ---
+  # This config fits a 35B-A3B MoE model on a 16 GB card. It offloads expert
+  # layers to CPU (-ncmoe 14), uses q8_0 KV cache, and MTP speculative decoding.
+  # The n-gram table is a separate shard and uses SSD mmap. The chat template
+  # file is the qwen4 tool-reference jinja. This repo keeps a copy at
+  # templates/qwen4-chat-template-tool-reference.jinja. Copy it to your model
+  # dir and update the --chat-template-file path below.
+  qwen4:
+    name: "Qwen4-35B-A3B (GSQ-RCO IQ3_XXS)"
+    cmd: |
+      llama-server
+      -m C:\models\qwen4\ISTA-DASLab\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+      --ple C:\models\qwen4\ISTA-DASLab\ngram\Qwen4-35B-A3B-ngram-BF16.gguf
+      --mmproj C:\models\qwen4\mmproj-BF16.gguf --image-min-tokens 1024 --no-mmproj-offload
+      -a qwen4 --load-mode none --lazy-mode off -ot per_layer_token_embd=CPU
+      -ngl all -sm layer -ncmoe 14 --moe-cache-mib 1536
+      -c 131072 -ctk q8_0 -ctv q8_0 -fa on -ub 1024
+      -np 1 --jinja --cache-reuse 256 --metrics -t 14
+      --chat-template-file C:\models\qwen4\qwen4-chat-template-tool-reference.jinja
+      --host 127.0.0.1 --port ${PORT}
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+      --spec-type draft-mtp --spec-draft-n-max 2
+    # Optional: aliases. Clients can use these instead of the id "qwen4".
+    # aliases: [q4, qwen4-flash]
+    # Optional: environment variables injected when Relama starts the process.
+    # env:
+    #   - "LLAMA_ARG_FLASH_ATTN=1"
+    # Optional: per-model idle unload in seconds. Overrides globalTTL. 0 = never.
+    # ttl: 300
+
+  # --- Example 2: Qwen3.6-35B-A3B (MoE), faster variant with dflash speculation ---
+  # A MoE model with dflash speculative decoding and lower ncmoe (4) for less
+  # CPU offload. Uses mmap+mlock to keep weights in RAM. This is a different
+  # spec type and offload level than example 1, so it shows the range of configs.
+  qwen36:
+    name: "Qwen3.6-35B-A3B (faster)"
+    cmd: |
+      llama-server
+      -m C:\models\qwen36\Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
+      -mm C:\models\qwen36\mmproj-BF16.gguf
+      -md C:\models\qwen36\dflash-Qwen3.6-35B-A3B-Q8_0.gguf --spec-type draft-dflash --spec-draft-n-max 4
+      -ngl all -ngld all
+      -c 131072 -fa on -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0
+      -ncmoe 4 --moe-cache-mib 512
+      -b 2048 -ub 512
+      --image-max-tokens 1024 --mtmd-batch-max-tokens 512
+      --jinja -np 1 --cache-reuse 256 --cache-ram 16384
+      --temp 0.7 --top-p 0.8 --top-k 20 --min-p 0 -n 16384
+      --host 127.0.0.1 --port ${PORT} --metrics --perf
+      -lm mmap+mlock -t 14 -tb 20
+
+# ============================================================
+# Optional per-model fields reference
+# Add any of these under a model id:
+#
+#   aliases: [id1, id2]      # Extra names for the request "model" field.
+#   env:                     # Environment variables at process start.
+#     - "KEY=VALUE"
+#   ttl: 300                 # Idle unload seconds for this model. Overrides globalTTL. 0 = never.
+#   filters:                 # Rewrite the request JSON before forwarding.
+#     stripParams: "a, b"    # Remove these params. "model" is never removed.
+#     setParams:             # Inject or default params.
+#       top_k: 20            # Always set.
+#       "max_tokens?": 4096  # Set only if the client did not send it.
+# ============================================================
