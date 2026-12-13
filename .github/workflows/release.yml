@@ -3,8 +3,8 @@ name: Release
 # Cut a release by pushing a tag whose version matches relama/Cargo.toml:
 #   git tag -a v0.1.0 -m "Relama 0.1.0" && git push github v0.1.0
 # The tag must point at a commit containing this workflow. Build artifacts are
-# named relama-<version>-<platform>, and a GitHub Release is created with
-# auto-generated notes plus a SHA256SUMS.txt.
+# named relama-<version>-<platform>.tar.gz (or .zip on Windows), and a GitHub
+# Release is created with auto-generated notes plus a SHA256SUMS.txt.
 
 on:
   push:
@@ -82,17 +82,19 @@ jobs:
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
-          asset="relama-${ver}-${{ matrix.name }}"
           mkdir -p dist/pkg
           if [[ "${{ matrix.target }}" == *windows* ]]; then
+            ext="zip"
             cp "target/${{ matrix.target }}/release/relama.exe" dist/pkg/relama.exe
           else
+            ext="tar.gz"
             cp "target/${{ matrix.target }}/release/relama" dist/pkg/relama
           fi
           cp ../relama.yaml dist/pkg/
           cp ../templates/qwen4-chat-template-tool-reference.jinja dist/pkg/
+          asset="relama-${ver}-${{ matrix.name }}.${ext}"
           cd dist/pkg
-          if [[ "$asset" == *.zip ]]; then
+          if [[ "$ext" == "zip" ]]; then
             7z a -tzip "../$asset" *
           else
             tar -czf "../$asset" *
@@ -117,7 +119,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum relama-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create release
         env:
@@ -127,4 +129,4 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --title "Relama ${ver}" \
             --generate-notes \
-            dist/relama-*.tar.gz dist/relama-*.zip dist/SHA256SUMS.txt
+            dist/relama-* dist/SHA256SUMS.txt
