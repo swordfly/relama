@@ -5,8 +5,9 @@
 //!    Release exes are copied to the Windows box by hand, so the hash shows at a
 //!    glance which build is deployed.
 //!
-//! 2. Windows-only icon embedding: embeds assets/relama.ico into the exe's resource
-//!    section, so Explorer / the taskbar / Alt-Tab show Relama's relay-loop logo.
+//! 2. Windows-only resource embedding: assets/relama.ico becomes the exe icon (Explorer /
+//!    the taskbar / Alt-Tab show Relama's relay-loop logo), and a VERSIONINFO block gives
+//!    the exe a file/product version, so Explorer's Details pane stops showing blanks.
 //!    Uses the embed-resource crate, which picks the right resource compiler for the
 //!    toolchain (rc.exe on MSVC, windres on GNU/minGW) and links the resource correctly.
 //!    Non-Windows targets don't use PE resources, so they skip this.
@@ -43,18 +44,75 @@ fn main() {
         panic!("missing assets/relama.ico; run assets/build-icon.sh to generate it");
     }
 
-    // Both rc.exe and windres consume a .rc; the icon resource ID is 1
-    // (Explorer picks the first icon group). Paths are normalized to forward
-    // slashes: both compilers accept them on Windows, avoiding escapes.
+    // Both rc.exe and windres consume a .rc. Resource names are scoped per type,
+    // so the icon (type ICON, id 1 — Explorer picks the first icon group) and the
+    // version resource (type VERSIONINFO, name VS_VERSION_INFO = 1) coexist.
+    // Paths are normalized to forward slashes: both compilers accept them on
+    // Windows, avoiding escapes.
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("cargo should set OUT_DIR"));
     let rc = out_dir.join("relama.rc");
     let path = ico.display().to_string().replace('\\', "/");
-    std::fs::write(&rc, format!("1 ICON \"{path}\"\n"))
+    std::fs::write(&rc, resource_script(&path))
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", rc.display()));
 
     // CompilationResult is #[must_use]; the call panics internally on failure,
     // so the only meaningful outcome here is "embedded".
     let _ = embed_resource::compile(&rc, embed_resource::NONE);
+}
+
+/// The .rc script: a VERSIONINFO block plus the icon. VS_VERSION_INFO is defined
+/// here instead of pulled from winver.h, so the script needs no SDK headers —
+/// rc.exe and windres both preprocess #defines. The numeric FILEVERSION fields
+/// must be plain numbers, so only the dotted crate version goes there; the git
+/// hash stays in `--version` (RELAMA_VERSION). Language/codepage 0x0409/0x04b0
+/// (English, UTF-16) matches the ASCII-only strings below.
+fn resource_script(ico_path: &str) -> String {
+    let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
+    let mut nums = [0u16; 4];
+    for (slot, part) in nums.iter_mut().zip(version.split('.').take(4)) {
+        *slot = part.parse().unwrap_or(0);
+    }
+    format!(
+        r#"#define VS_VERSION_INFO 1
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION {n0},{n1},{n2},{n3}
+ PRODUCTVERSION {n0},{n1},{n2},{n3}
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "swordfly"
+            VALUE "FileDescription", "Relama"
+            VALUE "FileVersion", "{version}"
+            VALUE "InternalName", "relama"
+            VALUE "LegalCopyright", "Copyright (c) 2026 swordfly"
+            VALUE "OriginalFilename", "relama.exe"
+            VALUE "ProductName", "Relama"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+1 ICON "{ico}"
+"#,
+        ico = ico_path,
+        n0 = nums[0],
+        n1 = nums[1],
+        n2 = nums[2],
+        n3 = nums[3],
+        version = version,
+    )
 }
 
 /// Bakes "0.1.0 (1a2b3c4)" into RELAMA_VERSION for main.rs. When git info is
