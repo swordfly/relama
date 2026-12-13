@@ -50,6 +50,19 @@ pub struct GpuStats {
     pub at: u64,
 }
 
+/// CPU + RAM stats (sysinfo — zero process spawn, cross-platform; always available)
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct CpuStats {
+    /// Overall CPU usage, 0-100 (average across all logical cores)
+    pub cpu_pct: f64,
+    /// Busiest single logical core, 0-100
+    pub cpu_core_max_pct: f64,
+    pub cpu_count: u32,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub at: u64,
+}
+
 #[derive(Debug)]
 struct LogBuf {
     lines: VecDeque<(u64, String)>, // (unix seconds, text)
@@ -149,6 +162,7 @@ pub struct Manager {
     next_port: AtomicU32,
     pub http: reqwest::Client,
     pub gpu: Arc<RwLock<Option<GpuStats>>>,
+    pub cpu: Arc<RwLock<Option<CpuStats>>>,
     /// Path to relama.yaml: the smart-param measured feedback (relama-tuner.json) lives next to it
     config_path: String,
 }
@@ -168,6 +182,7 @@ impl Manager {
             next_port: AtomicU32::new(start_port as u32),
             http,
             gpu: Arc::new(RwLock::new(None)),
+            cpu: Arc::new(RwLock::new(None)),
             config_path,
         })
     }
@@ -203,6 +218,10 @@ impl Manager {
 
     pub fn gpu_stats(&self) -> Option<GpuStats> {
         *self.gpu.read().unwrap()
+    }
+
+    pub fn cpu_stats(&self) -> Option<CpuStats> {
+        *self.cpu.read().unwrap()
     }
 
     fn alloc_port(&self) -> Result<u16> {
@@ -308,11 +327,12 @@ impl Manager {
         let url = format!("http://127.0.0.1:{port}/health");
         loop {
             if tokio::time::Instant::now() >= deadline {
-                let msg = format!(
-                    "health check timed out after {hct}s; model {} not ready",
-                    m.id
-                );
                 self.stop_inner(&m).await;
+                let msg = oom_self_heal(
+                    &m,
+                    &format!("health check timed out after {hct}s; model {} not ready", m.id),
+                )
+                .await;
                 *m.state.lock().unwrap() = ModelState::Failed;
                 *m.last_error.lock().unwrap() = Some(msg.clone());
                 m.push_log(format!("[relama] {msg}"));
@@ -327,8 +347,9 @@ impl Manager {
                 }
             };
             if exited_early {
-                let msg = "process exited before becoming ready; see the logs".to_string();
                 self.stop_inner(&m).await;
+                let msg =
+                    oom_self_heal(&m, "process exited before becoming ready; see the logs").await;
                 *m.state.lock().unwrap() = ModelState::Failed;
                 *m.last_error.lock().unwrap() = Some(msg.clone());
                 m.push_log(format!("[relama] {msg}"));
@@ -636,6 +657,99 @@ impl Manager {
     }
 }
 
+/// Kill leftover llama-server.exe processes (Windows only; a no-op elsewhere).
+///
+/// relama stops its children via kill_on_drop + taskkill, but when relama itself is hard-killed
+/// (console window closed, taskkill /F) neither runs: the spawned llama-server.exe stays alive
+/// holding ~15GB of VRAM, and the next start dies with CUDA OOM — client retries then repeat the
+/// ~80s load → crash loop.
+///
+/// Both call sites guarantee safety: at startup the port bind has already succeeded (this instance
+/// owns the service and has spawned no children yet — anything found is a leftover), and after a
+/// failed start relama's own child has already been stopped. Returns the killed PIDs.
+#[cfg(windows)]
+pub async fn sweep_orphan_llama_servers() -> Vec<u32> {
+    use std::os::windows::process::CommandExt;
+    // tasklist is a fast native query; PowerShell would cost about a second
+    let out = tokio::task::spawn_blocking(|| {
+        let mut cmd = std::process::Command::new("tasklist");
+        cmd.args(["/FI", "IMAGENAME eq llama-server.exe", "/FO", "CSV", "/NH"]);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::null());
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.output()
+    })
+    .await;
+    let Ok(Ok(out)) = out else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    // CSV rows: "llama-server.exe","21564","Console","1","2,150,840 K";
+    // when nothing matches, tasklist prints an "INFO: No tasks..." notice instead — skipped below
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids: Vec<u32> = Vec::new();
+    for line in text.lines() {
+        let mut cols = line.split(',');
+        cols.next(); // image name
+        if let Some(pid) = cols.next().map(|s| s.trim_matches('"').trim()) {
+            if let Ok(pid) = pid.parse::<u32>() {
+                pids.push(pid);
+            }
+        }
+    }
+    for pid in &pids {
+        let _ = tokio::task::spawn_blocking({
+            let pid = *pid;
+            move || {
+                let mut cmd = std::process::Command::new("taskkill");
+                cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                cmd.status()
+            }
+        })
+        .await;
+    }
+    pids
+}
+
+/// Non-Windows: no sweep — a dev machine may run its own llama-server; killing it would surprise.
+#[cfg(not(windows))]
+pub async fn sweep_orphan_llama_servers() -> Vec<u32> {
+    Vec::new()
+}
+
+/// Do the model's recent log lines show a CUDA out-of-memory failure? llama-server prints
+/// "CUDA error: out of memory" — or "failed to fit params to free device memory" when it refuses
+/// to fit — right before aborting.
+fn log_indicates_oom(m: &Arc<Model>) -> bool {
+    m.log_tail(300).iter().any(|(_, line)| {
+        let l = line.to_lowercase();
+        l.contains("out of memory") || l.contains("failed to fit params to free device memory")
+    })
+}
+
+/// After a failed start: when the logs show CUDA OOM, VRAM is almost certainly held by a leftover
+/// llama-server.exe (see sweep_orphan_llama_servers) → sweep it so the next request can load, and
+/// turn the generic failure message into a diagnosis. Non-OOM failures pass through unchanged.
+async fn oom_self_heal(m: &Arc<Model>, base: &str) -> String {
+    if !log_indicates_oom(m) {
+        return base.to_string();
+    }
+    let killed = sweep_orphan_llama_servers().await;
+    let msg = if killed.is_empty() {
+        format!("{base} (CUDA OOM: no leftover llama-server.exe found — check the model parameters against free VRAM)")
+    } else {
+        let pids: Vec<String> = killed.iter().map(|p| p.to_string()).collect();
+        format!("{base} (CUDA OOM: leftover llama-server.exe PID {} killed; the next request will load again)", pids.join(", "))
+    };
+    crate::slog::err(format!("[relama] {msg}"));
+    msg
+}
+
 // llama-server logs after each generation (server-side measured speed, independent of the client):
 //   prompt eval time =     175.68 ms /    58 tokens (    3.03 ms per token,   329.03 tokens per second)
 //          eval time =   11155.39 ms /   528 tokens (   21.13 ms per token,    47.33 tokens per second)
@@ -773,12 +887,23 @@ fn extract_perf(m: &Arc<Model>, cfg_path: &str, line: &str) {
     });
 }
 
-/// Background: periodically poll GPU stats (temperature/VRAM/utilization).
-/// Depends on the nvidia-smi shipped with the NVIDIA driver (in System32 on Windows);
-/// in non-NVIDIA environments the query just fails silently and the UI hides the section.
+/// Background: periodically poll CPU/RAM (sysinfo, zero spawn, cross-platform) and GPU
+/// (NVIDIA via NVML — zero process spawn, runtime-loaded nvml.dll/libnvidia-ml.so; falls back
+/// to the nvidia-smi subprocess when NVML is unavailable). CPU/RAM refresh every tick
+/// regardless of model state; GPU is only queried when a model is running.
 pub async fn gpu_poll_loop(mgr: Arc<Manager>) {
+    // sysinfo: refresh_cpu() populates the logical-core list once; usage is diff-based, so
+    // the first in-loop refresh (5s later) already yields a real value.
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu();
+    let mut gpu_notice = false;
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        // CPU + RAM: always (sysinfo — no process spawn, works on Linux/macOS/Windows alike)
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        *mgr.cpu.write().unwrap() = cpu_stats_from(&sys);
+        // GPU: only when a model is running
         let any_running = mgr
             .model_list()
             .iter()
@@ -787,7 +912,16 @@ pub async fn gpu_poll_loop(mgr: Arc<Manager>) {
             *mgr.gpu.write().unwrap() = None;
             continue;
         }
-        if let Some(mut stats) = query_nvidia_smi().await {
+        // Prefer NVML (zero spawn); fall back to the nvidia-smi subprocess when NVML is absent.
+        let mut stats = crate::nvml::query_nvml().await;
+        if stats.is_none() && nvidia_smi_present() {
+            stats = query_nvidia_smi().await;
+        }
+        if stats.is_none() && !gpu_notice {
+            eprintln!("[relama] GPU stats unavailable (NVML absent; nvidia-smi not found or failed)");
+            gpu_notice = true;
+        }
+        if let Some(mut stats) = stats {
             // peak = maximum since any model has been running this round (reset after all stop)
             let mut g = mgr.gpu.write().unwrap();
             match g.as_ref() {
@@ -807,6 +941,47 @@ pub async fn gpu_poll_loop(mgr: Arc<Manager>) {
             *g = Some(stats);
         }
     }
+}
+
+/// Build a CpuStats snapshot from a refreshed sysinfo::System. Returns None only if there
+/// are no logical cores (never in practice).
+fn cpu_stats_from(sys: &sysinfo::System) -> Option<CpuStats> {
+    let cpus = sys.cpus();
+    let n = cpus.len();
+    if n == 0 {
+        return None;
+    }
+    let (sum, max) = cpus.iter().fold((0.0f32, 0.0f32), |(s, mx), c| {
+        let u = c.cpu_usage();
+        (s + u, if u > mx { u } else { mx })
+    });
+    Some(CpuStats {
+        cpu_pct: (sum / n as f32) as f64,
+        cpu_core_max_pct: max as f64,
+        cpu_count: n as u32,
+        ram_used_mb: sys.used_memory() / (1024 * 1024), // bytes → MiB
+        ram_total_mb: sys.total_memory() / (1024 * 1024),
+        at: now_secs(),
+    })
+}
+
+/// One-time cached probe: is the nvidia-smi binary present? On non-NVIDIA boxes the spawn
+/// fails instantly (ENOENT); the result is cached so gpu_poll_loop never retries. Returns
+/// true if the binary spawns at all (even if it later errors), false if it is absent.
+pub(crate) fn nvidia_smi_present() -> bool {
+    static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRESENT.get_or_init(|| {
+        let mut cmd = std::process::Command::new("nvidia-smi");
+        cmd.args(["--query-gpu=name", "--format=csv,noheader"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.output().is_ok()
+    })
 }
 
 fn max_opt<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Option<T> {

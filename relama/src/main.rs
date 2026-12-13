@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod manager;
+mod nvml;
 mod proxy;
 mod slog;
 mod state;
@@ -16,7 +17,7 @@ use axum::Router;
 use clap::Parser;
 
 use crate::config::Config;
-use crate::manager::Manager;
+use crate::manager::{sweep_orphan_llama_servers, Manager};
 use crate::state::AppState;
 
 /// Probe whether the HTTP service is usable: ready only once GET /ping reads pong.
@@ -180,6 +181,19 @@ async fn run(args: Vec<String>) -> Result<()> {
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
+
+    // Orphan sweep: when relama was hard-killed last time (console closed / taskkill /F), its
+    // kill_on_drop never ran and leftover llama-server.exe processes still hold VRAM — the first
+    // load would die with CUDA OOM. The bind above succeeded, so this instance owns the port and
+    // has spawned no children yet: everything found is a leftover. (Windows only; no-op elsewhere.)
+    let killed = sweep_orphan_llama_servers().await;
+    if !killed.is_empty() {
+        let pids: Vec<String> = killed.iter().map(|p| p.to_string()).collect();
+        slog::out(format!(
+            "[relama] startup sweep: killed leftover llama-server.exe (PIDs: {})",
+            pids.join(", ")
+        ));
+    }
 
     // -open: wait until the HTTP service is truly up (/ping returns pong) before opening the default browser
     if open_ui {

@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 regex = "1"
 sysinfo = "0.30"
+nvml-wrapper = "0.10"
 
 [profile.release]
 strip = true
