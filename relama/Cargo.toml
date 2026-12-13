@@ -1,6 +1,6 @@
 [package]
 name = "relama"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Hot-swap proxy for llama-server: multiple models on one GPU, Web UI, smart parameter suggestions, and automatic tuning"
 
