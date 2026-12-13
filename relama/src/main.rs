@@ -302,11 +302,12 @@ async fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Command-line interface (clap derive; --help/-h, --version/-V and usage errors come from clap's standard)
+/// Command-line interface (clap derive; --help/-h, --version/-V and usage errors come from clap's standard).
+/// RELAMA_VERSION is stamped by build.rs: crate version plus the short git hash of the build commit.
 #[derive(Parser, Debug)]
 #[command(
     name = "relama",
-    version,
+    version = env!("RELAMA_VERSION"),
     about = "Multi-model hot-swap proxy: switches llama-server based on the model each client request names"
 )]
 struct Cli {

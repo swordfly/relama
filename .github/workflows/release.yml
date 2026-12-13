@@ -1,0 +1,130 @@
+name: Release
+
+# Cut a release by pushing a tag whose version matches relama/Cargo.toml:
+#   git tag -a v0.1.0 -m "Relama 0.1.0" && git push github v0.1.0
+# The tag must point at a commit containing this workflow. Build artifacts are
+# named relama-<version>-<platform>, and a GitHub Release is created with
+# auto-generated notes plus a SHA256SUMS.txt.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # create the GitHub Release; artifact upload/download use the actions runtime token
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify tag
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relama
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: relama
+      - name: Tag matches Cargo.toml version
+        run: |
+          cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          tag_ver="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_ver" != "$tag_ver" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_ver}"
+            exit 1
+          fi
+      - name: Test
+        run: cargo test
+
+  build:
+    name: build ${{ matrix.name }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: mac-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: mac-x64
+          # CI uses the runner-default MSVC toolchain; local build-win.sh uses
+          # GNU via cargo-zigbuild. Both produce standard x64 exes.
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: win-x64
+    defaults:
+      run:
+        working-directory: relama
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: relama
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      # Distribution layout matches build-win.sh: binary + relama.yaml + jinja
+      # template, laid out flat, so every platform ships the same file set.
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          asset="relama-${ver}-${{ matrix.name }}"
+          mkdir -p dist/pkg
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/relama.exe" dist/pkg/relama.exe
+          else
+            cp "target/${{ matrix.target }}/release/relama" dist/pkg/relama
+          fi
+          cp ../relama.yaml dist/pkg/
+          cp ../templates/qwen4-chat-template-tool-reference.jinja dist/pkg/
+          cd dist/pkg
+          if [[ "$asset" == *.zip ]]; then
+            7z a -tzip "../$asset" *
+          else
+            tar -czf "../$asset" *
+          fi
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.asset }}
+          path: relama/dist/${{ steps.package.outputs.asset }}
+
+  release:
+    name: create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "Relama ${ver}" \
+            --generate-notes \
+            dist/relama-*.tar.gz dist/relama-*.zip dist/SHA256SUMS.txt
