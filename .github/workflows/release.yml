@@ -126,7 +126,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ver="${GITHUB_REF_NAME#v}"
+          # --repo: this job has no checkout step, so gh can't infer the target
+          # repo from a git remote ("fatal: not a git repository"). GITHUB_REPOSITORY
+          # is always set by Actions.
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "Relama ${ver}" \
             --generate-notes \
             dist/relama-* dist/SHA256SUMS.txt
