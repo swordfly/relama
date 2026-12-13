@@ -18,7 +18,8 @@ use crate::manager::GpuStats;
 /// tick — init loads function symbols from the lib and is "somewhat expensive" per the crate.
 pub(crate) fn nvml_available() -> Option<&'static nvml_wrapper::Nvml> {
     static NVML: OnceLock<Option<nvml_wrapper::Nvml>> = OnceLock::new();
-    NVML.get_or_init(|| nvml_wrapper::Nvml::init().ok()).as_ref()
+    NVML.get_or_init(|| nvml_wrapper::Nvml::init().ok())
+        .as_ref()
 }
 
 /// Query the first GPU's stats via NVML (zero process spawn — direct FFI). Returns `None`

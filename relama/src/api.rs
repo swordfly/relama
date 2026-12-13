@@ -308,13 +308,24 @@ pub async fn metrics(State(st): State<AppState>) -> Response {
         out.push_str("# HELP relama_cpu_percent Overall CPU usage (average across logical cores)\n# TYPE relama_cpu_percent gauge\n");
         out.push_str(&format!("relama_cpu_percent {:.1}\n", c.cpu_pct));
         out.push_str("# HELP relama_cpu_core_max_percent Busiest single logical core usage\n# TYPE relama_cpu_core_max_percent gauge\n");
-        out.push_str(&format!("relama_cpu_core_max_percent {:.1}\n", c.cpu_core_max_pct));
+        out.push_str(&format!(
+            "relama_cpu_core_max_percent {:.1}\n",
+            c.cpu_core_max_pct
+        ));
         out.push_str("# HELP relama_cpu_logical_count Number of logical cores\n# TYPE relama_cpu_logical_count gauge\n");
         out.push_str(&format!("relama_cpu_logical_count {}\n", c.cpu_count));
         out.push_str("# HELP relama_ram_used_bytes RAM used\n# TYPE relama_ram_used_bytes gauge\n");
-        out.push_str(&format!("relama_ram_used_bytes {}\n", c.ram_used_mb * 1024 * 1024));
-        out.push_str("# HELP relama_ram_total_bytes RAM total\n# TYPE relama_ram_total_bytes gauge\n");
-        out.push_str(&format!("relama_ram_total_bytes {}\n", c.ram_total_mb * 1024 * 1024));
+        out.push_str(&format!(
+            "relama_ram_used_bytes {}\n",
+            c.ram_used_mb * 1024 * 1024
+        ));
+        out.push_str(
+            "# HELP relama_ram_total_bytes RAM total\n# TYPE relama_ram_total_bytes gauge\n",
+        );
+        out.push_str(&format!(
+            "relama_ram_total_bytes {}\n",
+            c.ram_total_mb * 1024 * 1024
+        ));
     }
 
     // ── Merge the backend's raw metrics (llamacpp:*, including n_tokens_max etc.; skipped when the backend has no --metrics) ──

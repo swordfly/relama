@@ -330,7 +330,10 @@ impl Manager {
                 self.stop_inner(&m).await;
                 let msg = oom_self_heal(
                     &m,
-                    &format!("health check timed out after {hct}s; model {} not ready", m.id),
+                    &format!(
+                        "health check timed out after {hct}s; model {} not ready",
+                        m.id
+                    ),
                 )
                 .await;
                 *m.state.lock().unwrap() = ModelState::Failed;
@@ -918,7 +921,9 @@ pub async fn gpu_poll_loop(mgr: Arc<Manager>) {
             stats = query_nvidia_smi().await;
         }
         if stats.is_none() && !gpu_notice {
-            eprintln!("[relama] GPU stats unavailable (NVML absent; nvidia-smi not found or failed)");
+            eprintln!(
+                "[relama] GPU stats unavailable (NVML absent; nvidia-smi not found or failed)"
+            );
             gpu_notice = true;
         }
         if let Some(mut stats) = stats {
