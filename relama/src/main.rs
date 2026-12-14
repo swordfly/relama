@@ -1,4 +1,5 @@
 mod api;
+mod archive;
 mod config;
 mod manager;
 mod nvml;

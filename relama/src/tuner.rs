@@ -1175,7 +1175,17 @@ fn now_unix() -> u64 {
 }
 
 /// Record one successful load (called when the health check passes); pulls -c/-ncmoe/-ngl/-m from cmd.
-pub fn record_load(config_path: &str, model_id: &str, cmd: &str) {
+/// peak_vram_mib / gpu_total_mib / load_secs are the caller's measurements (NVML at
+/// health-check time); None when unavailable. Besides the `_loads` feedback record,
+/// this appends one event to the append-only archive (P1 data layer).
+pub fn record_load(
+    config_path: &str,
+    model_id: &str,
+    cmd: &str,
+    peak_vram_mib: Option<u64>,
+    gpu_total_mib: Option<u64>,
+    load_secs: Option<f64>,
+) {
     let _lock = DB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let tokens = tokenize_cmd(cmd);
     let rec = LoadRecord {
@@ -1215,6 +1225,24 @@ pub fn record_load(config_path: &str, model_id: &str, cmd: &str) {
     if let Ok(text) = serde_json::to_string_pretty(&db) {
         let _ = std::fs::write(&path, text);
     }
+    // archive: append-only event log (measured data layer; recording never breaks the load)
+    crate::archive::record(
+        config_path,
+        crate::archive::EventKind::Load,
+        model_id,
+        cmd,
+        crate::archive::Outcome::Ok,
+        crate::archive::Measured {
+            peak_vram_mib,
+            load_secs,
+            ..Default::default()
+        },
+        crate::archive::Env {
+            gpu_total_mib,
+            ..Default::default()
+        },
+        None,
+    );
 }
 
 /// Mark the model's newest unconfirmed record as "served a generation".
@@ -1617,8 +1645,8 @@ mod tests {
         let cfgp_s = cfgp.to_str().unwrap();
 
         let cmd1 = "llama-server -m /m/a.gguf -ngl all -ncmoe 20 -c 131072";
-        record_load(cfgp_s, "q4", cmd1);
-        record_load(cfgp_s, "q4", cmd1);
+        record_load(cfgp_s, "q4", cmd1, Some(15000), Some(16384), Some(27.0));
+        record_load(cfgp_s, "q4", cmd1, None, None, None);
         let hist = load_success_history(cfgp_s, "q4");
         assert_eq!(hist.len(), 2);
         assert!(hist.iter().all(|r| !r.served));
@@ -1647,6 +1675,18 @@ mod tests {
         .unwrap();
         let db = load_tuner_db(cfgp_s);
         assert!(db.contains_key("_loads") && db.contains_key("q4"));
+
+        // archive: one event per load, measurements carried through, both hashes equal
+        let evs = crate::archive::load_events(cfgp_s);
+        assert_eq!(evs.len(), 2);
+        assert!(evs.iter().all(|e| {
+            e.kind == crate::archive::EventKind::Load && e.outcome == crate::archive::Outcome::Ok
+        }));
+        assert_eq!(evs[0].measured.peak_vram_mib, Some(15000));
+        assert_eq!(evs[0].measured.load_secs, Some(27.0));
+        assert_eq!(evs[0].env.gpu_total_mib, Some(16384));
+        assert_eq!(evs[0].model_path, "/m/a.gguf");
+        assert_eq!(evs[0].hash, evs[1].hash);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

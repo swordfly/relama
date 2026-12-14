@@ -32,6 +32,11 @@
 //! ② Force-insert a control round of the baseline parameters at the midpoint; its
 //!    measured score is the environment drift factor, and every later score is
 //!    divided by it for normalization.
+//!
+//! Measurement archive (P1 data layer): every round — warm-up, baseline, and each
+//! search trial — appends one event to relama-archive.jsonl (see [`crate::archive`]),
+//! recording the parameters that actually ran plus their measurements. Pure
+//! recording; no search behavior depends on it yet.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,6 +47,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+use crate::archive;
 use crate::config::{parse_cmd, Config, ServerPeek};
 use crate::tuner;
 
@@ -707,6 +713,42 @@ fn apply_combo(cmd_raw: &str, combo: &[(String, String)]) -> String {
     tokens.join(" ")
 }
 
+/// One tuning round → archive event (append-only JSONL; the P1 measured-data layer).
+/// Pure recording: nothing reads it back yet. `tr` is None for rounds that never
+/// produced a TrialResult (start/probe failure).
+fn record_trial(
+    config_path: &str,
+    model: &str,
+    cmd: &str,
+    outcome: archive::Outcome,
+    tr: Option<&TrialResult>,
+    gpu_total: Option<u64>,
+    note: Option<&str>,
+) {
+    let measured = match tr {
+        Some(t) => archive::Measured {
+            peak_vram_mib: Some(t.peak_mib),
+            load_secs: Some(t.load_wall_secs),
+            decode_tps: Some(t.suite.decode),
+            prefill_tps: Some(t.suite.prefill),
+        },
+        None => archive::Measured::default(),
+    };
+    archive::record(
+        config_path,
+        archive::EventKind::Trial,
+        model,
+        cmd,
+        outcome,
+        measured,
+        archive::Env {
+            gpu_total_mib: gpu_total,
+            ..Default::default()
+        },
+        note,
+    );
+}
+
 pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     let cfg = Config::load(config_path)?;
     let cmd_raw = tuner::model_cmd(&cfg, &args.model)?.to_string();
@@ -761,6 +803,11 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "[relama tune] scoring: 0.6 x decode ratio + 0.4 x prefill ratio (vs baseline; failed candidates score {BAD_SCORE})\n"
     );
 
+    // Card total VRAM for the guard and the archive env (inert without nvidia-smi)
+    let gpu_total = crate::manager::query_nvidia_smi()
+        .await
+        .and_then(|g| g.mem_total_mb);
+
     // 3) Baseline: run twice; discard the first (warm-up), score against the second
     print!("[baseline] warm-up round (discarded)... ");
     std::io::Write::flush(&mut std::io::stdout()).ok();
@@ -771,6 +818,15 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             println!("failed");
             e.context("baseline failed to start; fix the current parameters before tuning")
         })?;
+    record_trial(
+        config_path,
+        &args.model,
+        &cmd_raw,
+        archive::Outcome::Ok,
+        Some(&warm),
+        gpu_total,
+        Some("warmup (discarded)"),
+    );
     println!("done; cooling down, then re-measuring the baseline (scoring reference)... ");
     tokio::time::sleep(BASE_WARMUP_GAP).await;
     let port2 = alloc_free_port(args.port_start)?;
@@ -780,15 +836,20 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             println!("failed");
             e.context("baseline failed to start; fix the current parameters before tuning")
         })?;
+    record_trial(
+        config_path,
+        &args.model,
+        &cmd_raw,
+        archive::Outcome::Ok,
+        Some(&base),
+        gpu_total,
+        Some("baseline (scoring reference)"),
+    );
     println!(
         "done ({:.0}s) decode={:.1} t/s  prefill={:.0} t/s  peak VRAM={} MiB\n",
         base.load_wall_secs, base.suite.decode, base.suite.prefill, base.peak_mib
     );
 
-    // Card total VRAM for the guard (inert without nvidia-smi)
-    let gpu_total = crate::manager::query_nvidia_smi()
-        .await
-        .and_then(|g| g.mem_total_mb);
     if let Some(t) = gpu_total {
         if at_vram_wall(base.peak_mib, Some(t)) {
             println!(
@@ -897,6 +958,17 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             Ok(tr) if tr.pruned => {
                 let ratio = tr.suite.decode / base.suite.decode;
                 println!("✗ pruned (quick decode ratio {ratio:.2} < {PRUNE_RATIO})");
+                record_trial(
+                    config_path,
+                    &args.model,
+                    &trial_cmd,
+                    archive::Outcome::Pruned,
+                    Some(&tr),
+                    gpu_total,
+                    Some(&format!(
+                        "pruned: quick decode ratio {ratio:.2} < {PRUNE_RATIO}"
+                    )),
+                );
                 records.push(serde_json::json!({
                     "i": i + 1, "params": params, "outcome": "pruned",
                     "score": BAD_SCORE, "quick_decode_ratio": ratio,
@@ -909,6 +981,20 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
                     tr.peak_mib,
                     gpu_total.unwrap_or(0)
                 );
+                record_trial(
+                    config_path,
+                    &args.model,
+                    &trial_cmd,
+                    archive::Outcome::Fail,
+                    Some(&tr),
+                    gpu_total,
+                    Some(&format!(
+                        "vram wall: peak {} MiB within {} MiB of {} MiB total",
+                        tr.peak_mib,
+                        VRAM_WALL_MARGIN_MIB,
+                        gpu_total.unwrap_or(0)
+                    )),
+                );
                 records.push(serde_json::json!({
                     "i": i + 1, "params": params, "outcome": "vram_wall", "score": BAD_SCORE,
                     "peak_mem_mb": tr.peak_mib,
@@ -920,6 +1006,15 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
                 drift = Some(d);
                 control_done = true;
                 println!("✓ control round: score={d:.3} = environment drift factor; later scores are divided by it");
+                record_trial(
+                    config_path,
+                    &args.model,
+                    &trial_cmd,
+                    archive::Outcome::Ok,
+                    Some(&tr),
+                    gpu_total,
+                    Some("control round (drift factor)"),
+                );
                 records.push(serde_json::json!({"i": i + 1, "params": params, "outcome": "control", "score": d, "peak_mem_mb": tr.peak_mib}));
             }
             Ok(tr) => {
@@ -935,6 +1030,15 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
                     tr.suite.prefill / base.suite.prefill,
                     peak_mib,
                     t0.elapsed().as_secs_f64(),
+                );
+                record_trial(
+                    config_path,
+                    &args.model,
+                    &trial_cmd,
+                    archive::Outcome::Ok,
+                    Some(&tr),
+                    gpu_total,
+                    None,
                 );
                 let better = best.as_ref().map(|(bs, _, _)| score > *bs).unwrap_or(true);
                 if better {
@@ -954,6 +1058,20 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
                 let msg = format!("{e:#}");
                 let first_line = msg.lines().next().unwrap_or("unknown error").to_string();
                 println!("✗ failed: {first_line}");
+                let outcome = if msg.to_lowercase().contains("out of memory") {
+                    archive::Outcome::Oom
+                } else {
+                    archive::Outcome::Fail
+                };
+                record_trial(
+                    config_path,
+                    &args.model,
+                    &trial_cmd,
+                    outcome,
+                    None,
+                    gpu_total,
+                    Some(&first_line),
+                );
                 records.push(serde_json::json!({
                     "i": i + 1, "params": params, "outcome": "failed",
                     "score": BAD_SCORE, "error": first_line,

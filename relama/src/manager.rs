@@ -372,8 +372,18 @@ impl Manager {
             m.id,
             t_spawn.elapsed().as_secs_f64()
         ));
-        // measured-feedback loop: record this successful load (served is confirmed by the first generation log)
-        crate::tuner::record_load(&self.config_path, &m.id, &cmd_raw);
+        // measured-feedback loop: record this successful load (served is confirmed by the first
+        // generation log). NVML gives the resident VRAM at health-check time and the card total;
+        // both are None without an NVIDIA driver (the archive event still gets written).
+        let gpu = crate::nvml::query_nvml().await;
+        crate::tuner::record_load(
+            &self.config_path,
+            &m.id,
+            &cmd_raw,
+            gpu.as_ref().and_then(|g| g.mem_used_mb),
+            gpu.and_then(|g| g.mem_total_mb),
+            *m.load_secs.lock().unwrap(),
+        );
 
         // set as the active model
         let act = Active {
