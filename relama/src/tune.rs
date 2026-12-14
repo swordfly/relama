@@ -694,6 +694,19 @@ fn key_of(combo: &[(String, String)]) -> String {
         .join(" ")
 }
 
+/// Apply a candidate combo to the baseline cmd text (set_flag semantics: replace an
+/// existing value in place, append the canonical flag when absent). Every trial runs
+/// this command — the search only measures anything if each round actually runs its
+/// own candidate. A control round's combo equals the baseline values, so this
+/// reproduces cmd_raw as-is.
+fn apply_combo(cmd_raw: &str, combo: &[(String, String)]) -> String {
+    let mut tokens = tuner::tokenize_cmd(cmd_raw);
+    for (k, v) in combo {
+        tuner::set_flag(&mut tokens, k, v);
+    }
+    tokens.join(" ")
+}
+
 pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     let cfg = Config::load(config_path)?;
     let cmd_raw = tuner::model_cmd(&cfg, &args.model)?.to_string();
@@ -846,6 +859,11 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             }
         }
         let params: HashMap<String, String> = combo.iter().cloned().collect();
+        // The trial must actually run its own candidate: apply the combo to the
+        // baseline cmd here. Previously the drawn combo was only printed and
+        // scored — every round launched the baseline. The control round's combo
+        // equals the baseline values, so this reproduces cmd_raw unchanged.
+        let trial_cmd = apply_combo(&cmd_raw, &combo);
         if is_control {
             print!(
                 "[control {:>2}/{}] {key} (baseline control round)... ",
@@ -867,7 +885,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         let t0 = std::time::Instant::now();
         let port = alloc_free_port(args.port_start)?;
         match run_trial(
-            &cmd_raw,
+            &trial_cmd,
             port,
             health_timeout,
             args.reps,
@@ -1010,11 +1028,8 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         best_tr.peak_mib,
     );
 
-    // 6) Build the new cmd (apply knobs to the original token sequence; ${PORT} etc. stay untouched) and print it
-    let mut new_tokens = tuner::tokenize_cmd(&cmd_raw);
-    for (k, v) in &best_combo {
-        tuner::set_flag(&mut new_tokens, k, v);
-    }
+    // 6) Build the new cmd (same application as every trial round; ${PORT} etc. stay untouched) and print it
+    let new_tokens = tuner::tokenize_cmd(&apply_combo(&cmd_raw, &best_combo));
     println!("new cmd   :\n  {}", new_tokens.join(" "));
 
     // 7) --apply: write back only if not worse than baseline; also store the best result in the measurement store
@@ -1177,5 +1192,26 @@ mod tests {
         assert!(at_vram_wall(16120, Some(16376))); // margin exactly 256 → at the wall
         assert!(!at_vram_wall(15979, Some(16376))); // margin 397 → safe
         assert!(!at_vram_wall(99999, None)); // no nvidia-smi → inert
+    }
+
+    #[test]
+    fn apply_combo_replaces_in_place_and_appends() {
+        let cmd = "llama-server -m x.gguf -ncmoe 14 -ub 1024";
+        // existing flag: value replaced in place, token order untouched
+        assert_eq!(
+            apply_combo(cmd, &[("ncmoe".to_string(), "8".to_string())]),
+            "llama-server -m x.gguf -ncmoe 8 -ub 1024"
+        );
+        // absent flag: canonical spelling appended at the end
+        assert_eq!(
+            apply_combo(cmd, &[("fa".to_string(), "on".to_string())]),
+            "llama-server -m x.gguf -ncmoe 14 -ub 1024 -fa on"
+        );
+        // baseline combo reproduces the cmd as-is (the control round is a true no-op)
+        let base_combo = vec![
+            ("ncmoe".to_string(), "14".to_string()),
+            ("ub".to_string(), "1024".to_string()),
+        ];
+        assert_eq!(apply_combo(cmd, &base_combo), cmd);
     }
 }
