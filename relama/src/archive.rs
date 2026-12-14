@@ -141,6 +141,7 @@ pub fn param_map(cmd: &str) -> BTreeMap<String, String> {
 /// Build one event from a cmd and append it to the archive. Derives model_path,
 /// fingerprint and param map from cmd, so loads and trials of the same parameters
 /// stay joinable. Append failures are swallowed: recording must never break a load.
+#[allow(clippy::too_many_arguments)]
 pub fn record(
     config_path: &str,
     kind: EventKind,

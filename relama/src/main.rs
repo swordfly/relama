@@ -1,5 +1,6 @@
 mod api;
 mod archive;
+mod calibration;
 mod config;
 mod manager;
 mod nvml;

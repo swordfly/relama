@@ -18,6 +18,14 @@
 //! used MORE VRAM than the current parameters and actually ran successfully, the conservative
 //! denominators are disproven on this machine -> suppress critical -c/-ngl/-ncmoe shrink
 //! suggestions (measurement trumps formula).
+//!
+//! P2 (estimate calibration, crate::calibration): the archive is read back per model —
+//! the empirical overhead term is calibrated from measured peaks once >= 3 samples exist
+//! (cold start keeps the static constants), the measured headroom ledger feeds the red line,
+//! and the _loads proof is upgraded to a bidirectional frontier: an archive event that ran
+//! a config at least as demanding suppresses critical shrinks just like a served _loads
+//! record, while a measured peak closer to the wall than predicted tightens the output
+//! (red line + trade-offs).
 
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
@@ -26,6 +34,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::calibration::{Calibration, REDLINE_MIB, TIGHT_MIB};
 use crate::config::Config;
 
 // ───────────────────────── GGUF parsing ─────────────────────────
@@ -119,7 +128,7 @@ fn ggml_type_block(ty: u32) -> Result<(u64, u64)> {
 }
 
 /// KV cache type → bytes per element (llama.cpp allocates per block)
-fn kv_cache_bytes(kind: &str) -> Result<f64> {
+pub fn kv_cache_bytes(kind: &str) -> Result<f64> {
     match kind.to_ascii_lowercase().as_str() {
         "f16" | "bf16" => Ok(2.0),
         "q8_0" => Ok(34.0 / 32.0),
@@ -538,14 +547,25 @@ pub struct Suggestion {
 pub struct Estimate {
     pub weight_gib: f64,
     pub kv_per_token_kib: f64,
+    /// Effective overhead term (MiB): calibrated from measured peaks once >= 3 archive
+    /// samples exist ([`crate::calibration`]), otherwise the static COMPUTE_MIB constant.
     pub compute_mib: u64,
+    /// Archive samples behind compute_mib (0 / below the calibration threshold = static constant)
+    pub overhead_samples: usize,
     pub reserve_mib: u64,
     pub avail_mib: Option<u64>,
     /// Estimated maximum supported context (constrained by VRAM)
     pub max_ctx: u64,
     pub fits: bool,
+    /// Highest measured VRAM peak (MiB) for this model on this GPU (archive; None when empty)
+    pub measured_peak_mib: Option<u64>,
+    /// vram_total − measured_peak (MiB); None until the archive has a peak or the GPU is unknown
+    pub headroom_mib: Option<u64>,
+    /// Measured headroom below the red line — demand-increasing suggestions get held back
+    pub redline: bool,
     /// Measured-feedback closed loop: unix seconds of the time this parameter combination
-    /// successfully loaded and served a generation. When Some, the static estimate's critical
+    /// successfully loaded and served a generation (a served _loads record OR an archive
+    /// event of an equally demanding config). When Some, the static estimate's critical
     /// shrink suggestions (-c/-ngl/-ncmoe) are suppressed.
     pub proven_at: Option<u64>,
 }
@@ -658,19 +678,23 @@ pub fn recommend(
     hw: &Hardware,
     tokens: &[String],
 ) -> Result<(Vec<Suggestion>, Estimate)> {
-    recommend_with(model_id, info, hw, tokens, &[])
+    recommend_with(model_id, info, hw, tokens, &[], &Calibration::default())
 }
 
 /// Recommendation with measured feedback: hist holds this model's successful load records on this machine.
 /// If a record exists that used MORE VRAM than the current parameters and actually ran successfully
 /// (larger ctx, more expert offload, more offloaded layers, same model file), the static estimate's
 /// conservative denominators are disproven on this machine → suppress critical -c/-ngl/-ncmoe shrink suggestions.
+/// calib is the archive-calibrated state (crate::calibration): the empirical overhead term, the
+/// measured headroom ledger (red line), and the bidirectional frontier. Its default value is a
+/// cold start: the static constants apply and behavior is unchanged.
 pub fn recommend_with(
     model_id: &str,
     info: &GgufInfo,
     hw: &Hardware,
     tokens: &[String],
     hist: &[LoadRecord],
+    calib: &Calibration,
 ) -> Result<(Vec<Suggestion>, Estimate)> {
     let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
     let mib = |b: u64| b / (1024 * 1024);
@@ -692,6 +716,14 @@ pub fn recommend_with(
     let proven = model_path
         .as_deref()
         .and_then(|mp| proven_success(hist, mp, cur_ctx, cur_ncmoe, cur_ngl.as_deref()));
+    // Bidirectional frontier (P2): an archive event that ran an equally demanding config is the
+    // same proof as a served _loads record — the estimate yields to measurement either way
+    let frontier_at = calib.ran(
+        cur_ctx.unwrap_or(4096),
+        cur_ncmoe,
+        ngl_pressure(cur_ngl.as_deref()),
+    );
+    let measured_proof = proven.is_some() || frontier_at.is_some();
 
     // ── Memory estimate (standard formula) ──
     // KV bytes per token = layers × KV heads × (K dim + V dim) × bytes per element
@@ -713,12 +745,18 @@ pub fn recommend_with(
     let tail_gpu = info.tail_bytes.saturating_sub(ot_tail_cpu);
     let weights_gpu = (tail_gpu + layer_gpu) as f64;
 
+    // Overhead term: calibrated from measured peaks once enough samples exist, else the
+    // static constant (cold start) — see crate::calibration
+    let overhead_mib = calib.overhead_mib.unwrap_or(COMPUTE_MIB);
     let reserve_mib = hw.vram_total_mb.map(|t| (t / 10).max(1536)).unwrap_or(0);
     let avail_mib = hw
         .vram_free_mb
-        .map(|f| f.saturating_sub(reserve_mib + COMPUTE_MIB));
+        .map(|f| f.saturating_sub(reserve_mib + overhead_mib));
 
     let mut suggestions: Vec<Suggestion> = Vec::new();
+    // Tight measured headroom → the output also shows VRAM-retreat trade-offs ("what to trade,
+    // what it costs"); set further when a demand-increasing suggestion would cross the red line
+    let mut show_tradeoffs = calib.headroom_mib.map(|h| h < TIGHT_MIB).unwrap_or(false);
     #[allow(unused_assignments)]
     let mut est_max_ctx = info.context_length;
     let mut est_fits = true;
@@ -759,7 +797,7 @@ pub fn recommend_with(
                         if ctx3 >= 4096 {
                             est_max_ctx = ctx3;
                             moe_handled = true;
-                            if proven.is_none() {
+                            if !measured_proof {
                                 suggestions.push(Suggestion {
                                     flag: "ncmoe".into(),
                                     current: if cur_ncmoe == 0 {
@@ -798,7 +836,7 @@ pub fn recommend_with(
                         // not even one layer fits: shrinking layers is pointless; point to a lower quant or MoE offload
                         est_fits = false;
                         est_max_ctx = 0;
-                        if proven.is_none() {
+                        if !measured_proof {
                             suggestions.push(Suggestion {
                             flag: "ngl".into(),
                             current: cur_ngl.clone(),
@@ -823,7 +861,7 @@ pub fn recommend_with(
                         est_max_ctx = ctx2.max(1024);
                         let want = ngl_fit.to_string();
                         let changed = cur_ngl.as_deref() != Some(want.as_str());
-                        if proven.is_none() {
+                        if !measured_proof {
                             suggestions.push(Suggestion {
                             flag: "ngl".into(),
                             current: cur_ngl.clone(),
@@ -853,7 +891,7 @@ pub fn recommend_with(
     //    don't fit, so clamping ctx is pointless — no suggestion; and never clamp when this machine already
     //    proved a heavier config runs — measurement beats the static conservative estimate) ──
     if let Some(cur) = cur_ctx {
-        if est_max_ctx >= 1024 && cur > est_max_ctx && proven.is_none() {
+        if est_max_ctx >= 1024 && cur > est_max_ctx && !measured_proof {
             let v = (est_max_ctx / 256) * 256;
             suggestions.push(Suggestion {
                 flag: "c".into(),
@@ -869,17 +907,33 @@ pub fn recommend_with(
             });
         }
     } else if let Some(_vram) = hw.vram_total_mb {
-        // -c not set: suggest a value derived from VRAM (skipped when the weights themselves don't fit or a measured record exists)
-        if est_max_ctx >= 1024 && proven.is_none() {
+        // -c not set: suggest a value derived from VRAM (skipped when the weights themselves don't fit or a measured record exists).
+        // Red line (P2): adding KV is a VRAM demand increase — when measured headroom is tight
+        // the suggestion is held back and VRAM-retreat trade-offs are shown instead, unless the
+        // archive proves exactly this config already ran here (measurement wins).
+        if est_max_ctx >= 1024 && !measured_proof {
             let v = est_max_ctx.min(info.context_length);
-            suggestions.push(Suggestion {
-                flag: "c".into(),
-                current: None,
-                recommended: v.to_string(),
-                changed: true,
-                reason: "no context size set; recommending a value from the remaining VRAM".into(),
-                impact: "advice",
-            });
+            let kv_mib = kv_per_token * (v as f64) / (1024.0 * 1024.0);
+            let over_redline = calib
+                .headroom_mib
+                .map(|h| h < REDLINE_MIB || kv_mib + REDLINE_MIB as f64 > h as f64)
+                .unwrap_or(false);
+            let ran_v = calib
+                .ran(v, cur_ncmoe, ngl_pressure(cur_ngl.as_deref()))
+                .is_some();
+            if over_redline && !ran_v {
+                show_tradeoffs = true;
+            } else {
+                suggestions.push(Suggestion {
+                    flag: "c".into(),
+                    current: None,
+                    recommended: v.to_string(),
+                    changed: true,
+                    reason: "no context size set; recommending a value from the remaining VRAM"
+                        .into(),
+                    impact: "advice",
+                });
+            }
         }
     }
 
@@ -984,18 +1038,96 @@ pub fn recommend_with(
         }
     }
 
+    // ── VRAM-retreat trade-offs (P2): measured headroom tight → what to trade, what it costs ──
+    // Info-only (empty recommended → build_new_cmd never auto-writes): taking a trade-off changes
+    // the goal from "more context" to "free VRAM", which is the operator's call.
+    if show_tradeoffs {
+        if let Some(h) = calib.headroom_mib {
+            suggestions.extend(headroom_tradeoffs(info, cur_ncmoe, h, kv_per_token, calib));
+        }
+    }
+
     let _ = model_id;
     let est = Estimate {
         weight_gib: gib(info.weight_bytes),
         kv_per_token_kib: kv_per_token / 1024.0,
-        compute_mib: COMPUTE_MIB,
+        compute_mib: overhead_mib,
+        overhead_samples: calib.samples,
         reserve_mib,
         avail_mib,
         max_ctx: est_max_ctx,
         fits: est_fits,
-        proven_at: proven.map(|r| r.served_at.unwrap_or(r.at)),
+        measured_peak_mib: calib.measured_peak_mib,
+        headroom_mib: calib.headroom_mib,
+        redline: calib.redline,
+        proven_at: proven.map(|r| r.served_at.unwrap_or(r.at)).or(frontier_at),
     };
     Ok((suggestions, est))
+}
+
+/// VRAM-retreat trade-offs for tight measured headroom (P2): how much VRAM a retreat frees and
+/// what it costs, with measured numbers from the archive frontier where they exist. Info-only:
+/// every entry carries an empty recommended value, so build_new_cmd never auto-writes one.
+fn headroom_tradeoffs(
+    info: &GgufInfo,
+    cur_ncmoe: u64,
+    headroom_mib: u64,
+    kv_per_token: f64,
+    calib: &Calibration,
+) -> Vec<Suggestion> {
+    let mut out: Vec<Suggestion> = Vec::new();
+    let mib = |b: u64| b / (1024 * 1024);
+    let expert_layer = info.expert_bytes.checked_div(info.block_count).unwrap_or(0);
+
+    if info.expert_bytes > 0 && expert_layer > 0 && cur_ncmoe < info.block_count {
+        // MoE: raising -ncmoe moves expert weights to RAM — the cheapest VRAM retreat here
+        // (attention stays on the GPU at full speed; steps of 2 and 4 layers)
+        let mut last: Option<u64> = None;
+        for step in [2u64, 4] {
+            let delta = step.min(info.block_count - cur_ncmoe);
+            let target = cur_ncmoe + delta;
+            if last == Some(target) {
+                continue; // the remaining headroom is smaller than both steps → one entry only
+            }
+            last = Some(target);
+            let freed = mib(delta * expert_layer);
+            let combined = headroom_mib.saturating_add(freed);
+            let cost = match (calib.frontier.get(&cur_ncmoe), calib.frontier.get(&target)) {
+                (Some(a), Some(b)) if *a > 0.0 => format!(
+                    "measured cost: decode {a:.1} -> {b:.1} t/s ({:+.1}%)",
+                    (b - a) / a * 100.0
+                ),
+                (_, Some(b)) => format!("measured decode at ncmoe {target}: {b:.1} t/s"),
+                _ => "speed cost not measured yet (run tune to measure)".to_string(),
+            };
+            out.push(Suggestion {
+                flag: "ncmoe".into(),
+                current: Some(cur_ncmoe.to_string()),
+                recommended: String::new(), // info-only, never auto-written
+                changed: false,
+                reason: format!(
+                    "measured headroom is tight ({headroom_mib} MiB); raising -ncmoe \
+                     {cur_ncmoe} -> {target} frees ~{freed} MiB (headroom -> ~{combined} MiB); {cost}",
+                ),
+                impact: "info",
+            });
+        }
+    } else {
+        // Non-MoE: the VRAM levers are the KV cache — cap -c, or halve KV with q8_0
+        out.push(Suggestion {
+            flag: "c".into(),
+            current: None,
+            recommended: String::new(), // info-only, never auto-written
+            changed: false,
+            reason: format!(
+                "measured headroom is tight ({headroom_mib} MiB); KV costs ~{:.0} KiB/token — \
+                 retreat by capping -c or switching -ctk/-ctv to q8_0 (halves KV at negligible quality loss)",
+                kv_per_token / 1024.0
+            ),
+            impact: "info",
+        });
+    }
+    out
 }
 
 /// Build the new cmd token list from the suggestions (skipping info-only items with empty recommended values)
@@ -1287,7 +1419,7 @@ pub fn load_success_history(config_path: &str, model_id: &str) -> Vec<LoadRecord
 }
 
 /// The "VRAM pressure" of -ngl: layer count; "all" means maximum; absent means 0 (pure CPU)
-fn ngl_pressure(v: Option<&str>) -> u64 {
+pub fn ngl_pressure(v: Option<&str>) -> u64 {
     match v {
         None => 0,
         Some("all") => u64::MAX,
@@ -1538,13 +1670,22 @@ mod tests {
         let tokens = tokenize_cmd("llama-server -m x.gguf -ngl 99 -c 131072");
 
         // control: with no history, a -c shrink must be suggested
-        let (sug0, est0) = recommend_with("t", &info, &hw16g(), &tokens, &[]).unwrap();
+        let (sug0, est0) =
+            recommend_with("t", &info, &hw16g(), &tokens, &[], &Calibration::default()).unwrap();
         assert!(sug0.iter().any(|s| s.flag == "c"));
         assert_eq!(est0.proven_at, None);
 
         // with a successful same-config record → suppressed
         let hist = vec![rec("x.gguf", Some(131072), 0, Some("99"), true)];
-        let (sug, est) = recommend_with("t", &info, &hw16g(), &tokens, &hist).unwrap();
+        let (sug, est) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &hist,
+            &Calibration::default(),
+        )
+        .unwrap();
         assert!(
             sug.iter().all(|s| s.flag != "c"),
             "no -c shrink suggestion once 131072 was proven to run"
@@ -1560,7 +1701,8 @@ mod tests {
 
         // smaller ctx (tighter historical KV budget) → not proof
         let h1 = vec![rec("x.gguf", Some(65536), 0, Some("99"), true)];
-        let (sug, est) = recommend_with("t", &info, &hw16g(), &tokens, &h1).unwrap();
+        let (sug, est) =
+            recommend_with("t", &info, &hw16g(), &tokens, &h1, &Calibration::default()).unwrap();
         assert!(
             sug.iter().any(|s| s.flag == "c"),
             "-c should still be suggested when historical ctx is smaller"
@@ -1569,7 +1711,8 @@ mod tests {
 
         // loaded but never served a generation → not proof
         let h2 = vec![rec("x.gguf", Some(131072), 0, Some("99"), false)];
-        let (sug, _) = recommend_with("t", &info, &hw16g(), &tokens, &h2).unwrap();
+        let (sug, _) =
+            recommend_with("t", &info, &hw16g(), &tokens, &h2, &Calibration::default()).unwrap();
         assert!(
             sug.iter().any(|s| s.flag == "c"),
             "a record that never served cannot be proof"
@@ -1577,7 +1720,8 @@ mod tests {
 
         // different model file → old measurements void
         let h3 = vec![rec("other.gguf", Some(131072), 0, Some("99"), true)];
-        let (sug, _) = recommend_with("t", &info, &hw16g(), &tokens, &h3).unwrap();
+        let (sug, _) =
+            recommend_with("t", &info, &hw16g(), &tokens, &h3, &Calibration::default()).unwrap();
         assert!(
             sug.iter().any(|s| s.flag == "c"),
             "measurements of a different model file cannot be proof"
@@ -1617,20 +1761,228 @@ mod tests {
         let tokens = tokenize_cmd("llama-server -m x.gguf -ngl all -c 131072 -ctk q8_0 -ctv q8_0");
 
         // control: no history → the critical -ncmoe suggestion is present
-        let (sug0, _) = recommend_with("t", &info, &hw16g(), &tokens, &[]).unwrap();
+        let (sug0, _) =
+            recommend_with("t", &info, &hw16g(), &tokens, &[], &Calibration::default()).unwrap();
         assert!(sug0
             .iter()
             .any(|s| s.flag == "ncmoe" && s.impact == "critical"));
 
         // history: the same config ran successfully → suppressed
         let hist = vec![rec("x.gguf", Some(131072), 20, Some("all"), true)];
-        let (sug, est) = recommend_with("t", &info, &hw16g(), &tokens, &hist).unwrap();
+        let (sug, est) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &hist,
+            &Calibration::default(),
+        )
+        .unwrap();
         assert!(
             sug.iter()
                 .all(|s| !(s.flag == "ncmoe" && s.impact == "critical")),
             "no critical -ncmoe suggestion once the config was proven to run"
         );
         assert_eq!(est.proven_at, Some(1000));
+    }
+
+    // ── P2: archive calibration (crate::calibration) ─────────────────────────
+
+    fn tmp_cfg(tag: &str) -> (std::path::PathBuf, String) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "relama-tuner-p2-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfgp = dir.join("relama.yaml");
+        (dir, cfgp.to_str().unwrap().to_string())
+    }
+
+    /// Append one Ok load event straight to the archive (test-only; decode_tps feeds the
+    /// frontier, which tuner::record_load does not carry)
+    fn record_evt(cfgp: &str, cmd: &str, peak: Option<u64>, decode: Option<f64>) {
+        crate::archive::record(
+            cfgp,
+            crate::archive::EventKind::Load,
+            "t",
+            cmd,
+            crate::archive::Outcome::Ok,
+            crate::archive::Measured {
+                peak_vram_mib: peak,
+                decode_tps: decode,
+                ..Default::default()
+            },
+            crate::archive::Env::default(),
+            None,
+        );
+    }
+
+    /// qwen4-like MoE: 40 layers, experts 11480 MiB (287 MiB/layer), tail 100 MiB,
+    /// f16 KV = 160 KiB/token
+    fn fake_moe_info() -> GgufInfo {
+        let mib = 1024u64 * 1024;
+        GgufInfo {
+            version: 3,
+            architecture: "test".into(),
+            file_type: 23,
+            block_count: 40,
+            context_length: 131072,
+            head_count: 32,
+            head_count_kv: 8,
+            key_length: 128,
+            value_length: 128,
+            expert_count: Some(128),
+            tensor_count: 200,
+            weight_bytes: 16480 * mib,
+            layer_bytes: 16380 * mib,
+            tail_bytes: 100 * mib,
+            expert_bytes: 11480 * mib,
+            quant_name: "IQ4_XS".into(),
+            tensor_list: Vec::new(),
+        }
+    }
+
+    /// P2 acceptance: measured headroom 524 MiB (above the red line, below the comfort line)
+    /// → the demand-increasing -c advice is held back, and VRAM-retreat trade-offs with
+    /// measured cost are shown instead (ncmoe 14→16: frees ~574 MiB, decode 96.6→92.7 t/s).
+    #[test]
+    fn redline_holds_ctx_advice_and_shows_measured_tradeoff() {
+        let (dir, cfgp) = tmp_cfg("redline");
+        record_evt(
+            &cfgp,
+            "llama-server -m /m/q4.gguf -ncmoe 14",
+            Some(15860),
+            Some(96.6),
+        );
+        record_evt(
+            &cfgp,
+            "llama-server -m /m/q4.gguf -ncmoe 16",
+            Some(15286),
+            Some(92.7),
+        );
+        record_evt(
+            &cfgp,
+            "llama-server -m /m/q4.gguf -ncmoe 14",
+            Some(15852),
+            Some(96.4),
+        );
+
+        let info = fake_moe_info();
+        let hw = hw16g();
+        let calib = crate::calibration::calibrate(&cfgp, "t", "/m/q4.gguf", &info, &hw);
+        // -c unset: the engine derives a ctx from the remaining VRAM — the KV for it
+        // (~1640 MiB) far exceeds the 524 MiB headroom → held back, trade-offs instead
+        let tokens = tokenize_cmd("llama-server -m /m/q4.gguf -ncmoe 14 -ngl all");
+        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib).unwrap();
+
+        assert!(
+            sug.iter().all(|s| s.flag != "c"),
+            "demand-increasing -c advice must not cross the red line"
+        );
+
+        let t16 = sug
+            .iter()
+            .find(|s| s.flag == "ncmoe" && s.reason.contains("14 -> 16"))
+            .expect("trade-off ncmoe 14 -> 16");
+        assert!(t16.reason.contains("frees ~574 MiB"), "{}", t16.reason);
+        assert!(
+            t16.reason.contains("decode 96.6 -> 92.7 t/s"),
+            "{}",
+            t16.reason
+        );
+        assert!(t16.reason.contains("-4.0%"), "{}", t16.reason);
+        assert!(t16.recommended.is_empty() && !t16.changed && t16.impact == "info");
+
+        let t18 = sug
+            .iter()
+            .find(|s| s.flag == "ncmoe" && s.reason.contains("14 -> 18"))
+            .expect("trade-off ncmoe 14 -> 18");
+        assert!(t18.reason.contains("frees ~1148 MiB"), "{}", t18.reason);
+        assert!(t18.reason.contains("not measured yet"), "{}", t18.reason);
+
+        assert_eq!(est.headroom_mib, Some(524));
+        assert_eq!(est.measured_peak_mib, Some(15860));
+        assert!(!est.redline);
+        assert_eq!(est.overhead_samples, 0); // events carry no -c → no overhead samples
+        assert_eq!(est.compute_mib, 640); // static constant applies (cold overhead)
+        assert_eq!(est.proven_at, None); // events lack -c → no ctx demand proof
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2: archive proof — a load event that ran an equally demanding config suppresses the
+    /// -c clamp just like a served _loads record (the bidirectional frontier).
+    #[test]
+    fn archive_frontier_suppresses_critical_shrink() {
+        let (dir, cfgp) = tmp_cfg("frontier");
+        record_evt(
+            &cfgp,
+            "llama-server -m x.gguf -c 131072 -ncmoe 14 -ngl all",
+            Some(15860),
+            Some(96.6),
+        );
+        let info = fake_info(10 * 1024 * 1024 * 1024, 500 * 1024 * 1024, 131072);
+        let hw = hw16g();
+        let calib = crate::calibration::calibrate(&cfgp, "t", "x.gguf", &info, &hw);
+        let tokens = tokenize_cmd("llama-server -m x.gguf -c 131072 -ncmoe 14 -ngl all");
+        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib).unwrap();
+
+        // the clamp (critical, concrete value) must be suppressed; only the info-only
+        // KV-retreat note may remain under flag "c"
+        assert!(
+            sug.iter()
+                .all(|s| s.flag != "c" || s.recommended.is_empty()),
+            "an archive event that ran this config must suppress the -c clamp"
+        );
+        assert!(est.proven_at.is_some());
+        assert_eq!(est.headroom_mib, Some(524));
+        assert!(!est.redline);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2: ≥3 usable samples → the calibrated overhead term replaces COMPUTE_MIB, and the
+    /// wider avail window flows into the -c advice (headroom comfortable → no hold-back).
+    #[test]
+    fn calibrated_overhead_replaces_static_constant() {
+        let (dir, cfgp) = tmp_cfg("calibrated");
+        // predicted for -c 2048: weights 10240 MiB + KV 320 MiB = 10560 MiB; ctx below the
+        // 4096 floor keeps these events from proving the (unset) current config
+        let cmd = "llama-server -m x.gguf -c 2048";
+        record_evt(&cfgp, cmd, Some(10680), None); // overhead 120
+        record_evt(&cfgp, cmd, Some(10660), None); // overhead 100
+        record_evt(&cfgp, cmd, Some(10700), None); // overhead 140
+
+        let info = fake_info(10 * 1024 * 1024 * 1024, 500 * 1024 * 1024, 131072);
+        let hw = hw16g();
+        let tokens = tokenize_cmd("llama-server -m x.gguf");
+        let calib = crate::calibration::calibrate(&cfgp, "t", "x.gguf", &info, &hw);
+        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib).unwrap();
+
+        assert_eq!(est.compute_mib, 120);
+        assert_eq!(est.overhead_samples, 3);
+        assert_eq!(est.headroom_mib, Some(5684)); // 16384 − 10700: comfortable
+        assert!(!est.redline);
+        // avail 14626 → room 4386 → ceiling 27904; KV(27904) = 4360 MiB stays within
+        // headroom − 256 → the advice is allowed with the calibrated ceiling
+        assert!(
+            sug.iter()
+                .any(|s| s.flag == "c" && s.recommended == "27904"),
+            "advice must carry the calibrated ceiling: {:?}",
+            sug.iter()
+                .map(|s| (&s.flag, &s.recommended))
+                .collect::<Vec<_>>()
+        );
+
+        // control: the same call with a cold-start calibration keeps the static constant
+        let (_, est0) =
+            recommend_with("t", &info, &hw, &tokens, &[], &Calibration::default()).unwrap();
+        assert_eq!(est0.compute_mib, 640);
+        assert_eq!(est0.overhead_samples, 0);
+        assert_eq!(est0.max_ctx, 24576);
+        assert!(est0.headroom_mib.is_none());
+        assert!(!est0.redline);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// record_load / mark_served / load_success_history persistence round-trip
