@@ -14,10 +14,24 @@
 //!   decode = mean decode speed of the scored probes (short-512/short-1024/long-32k)
 //!   prefill = prefill speed of the long-32k probe
 //!
-//! Search algorithm: random search + early stop (ASHA-style). The first
-//! FULL_WARMUP_TRIALS rounds run the full probe suite to establish a trusted
-//! best; later candidates first run a "quick probe" (warm-up + short-512, one
-//! rep) and are dropped outright when the decode ratio falls below
+//! Search algorithm (P3): structure-aware search, not random draws.
+//! ① Warm start — when the archive holds this model's past trials, the best one
+//!    (by decode ratio vs the baseline) is the first candidate, not a random draw.
+//! ② ncmoe monotonic scan — decode speed rises as ncmoe falls (fewer experts on
+//!    the CPU) while feasibility falls with it, so the optimum is the smallest
+//!    ncmoe that still runs. With a calibrated estimate the boundary is predicted
+//!    and confirmed by 2-3 probes; without one, a binary search over the values
+//!    (~log2 probes) finds it.
+//! ③ Coordinate descent — the remaining knobs are swept in leverage order
+//!    (ncmoe > ub > spec-draft-n-max > ctk/ctv > -t > ngl > b/moe-cache-mib/
+//!    spec-type) from the best point found so far.
+//! Before a candidate spawns, a feasibility pre-check predicts its VRAM peak
+//! (GGUF + params + calibrated overhead); a candidate predicted at/over the wall
+//! is skipped without a ~20s load + probe round, unless the archive proves an
+//! equally demanding config already ran here.
+//! The first FULL_WARMUP_TRIALS rounds run the full probe suite to establish a
+//! trusted best; later candidates first run a "quick probe" (warm-up + short-512,
+//! one rep) and are dropped outright when the decode ratio falls below
 //! PRUNE_RATIO, saving the long-context probe time.
 //!
 //! Failure handling: load timeout / early process exit / probe error → the
@@ -38,7 +52,7 @@
 //! recording the parameters that actually ran plus their measurements. Pure
 //! recording; no search behavior depends on it yet.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -48,8 +62,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::archive;
+use crate::calibration::{self, Calibration};
 use crate::config::{parse_cmd, Config, ServerPeek};
-use crate::tuner;
+use crate::tuner::{self, GgufInfo};
 
 /// Subcommand arguments (parsed from clap in main.rs and passed in)
 pub struct TuneArgs {
@@ -130,6 +145,7 @@ struct ProbeRow {
 }
 
 /// Aggregated result of one probe round
+#[derive(Debug, Clone, Copy)]
 struct Suite {
     decode: f64,
     prefill: f64,
@@ -416,6 +432,7 @@ fn alloc_free_port(start: u16) -> Result<u16> {
 }
 
 /// Result of one trial. pruned=true means it was cut during the quick-probe stage (only the quick suite ran).
+#[derive(Debug, Clone, Copy)]
 struct TrialResult {
     suite: Suite,
     load_wall_secs: f64,
@@ -551,9 +568,41 @@ fn parse_knob_spec(spec: &str) -> Result<Knob> {
     })
 }
 
+/// Search leverage order (P3): knobs whose change moves the score most are swept
+/// first by the coordinate descent. Knobs outside this list sort last (alphabetically).
+const KNOB_LEVERAGE: &[&str] = &[
+    "ncmoe",
+    "ub",
+    "spec-draft-n-max",
+    "ctk",
+    "ctv",
+    "t",
+    "ngl",
+    "b",
+    "moe-cache-mib",
+    "spec-type",
+    "fa",
+    "lm",
+    "tb",
+    "c",
+    "ot",
+];
+
+/// Sort position of a knob: its leverage rank, unknown knobs last (then by name).
+fn leverage_rank(name: &str) -> (usize, String) {
+    (
+        KNOB_LEVERAGE
+            .iter()
+            .position(|&n| n == name)
+            .unwrap_or(usize::MAX),
+        name.to_string(),
+    )
+}
+
 /// Automatic candidates when no --tune is given: only knobs already present in cmd
-/// get values near their current setting (ncmoe/ub are the two biggest wins); if
-/// neither is present, error out and ask for explicit specs.
+/// get values near their current setting, in leverage order (ncmoe first — the
+/// biggest win); if none of the auto-searchable knobs is present, error out and
+/// ask for explicit specs.
 fn auto_knobs(tokens: &[String]) -> Vec<Knob> {
     let mut knobs = Vec::new();
     // Dedupe candidates with BTreeSet<i64> and sort numerically
@@ -582,38 +631,52 @@ fn auto_knobs(tokens: &[String]) -> Vec<Knob> {
             choices: set.iter().map(|n| n.to_string()).collect(),
         });
     }
+    // spec-draft-n-max: −1 / current / +1 (0 disables the draft model)
+    if let Some(v) =
+        tuner::find_flag_value(tokens, "spec-draft-n-max").and_then(|s| s.parse::<i64>().ok())
+    {
+        let mut set = BTreeSet::new();
+        for d in [-1i64, 0, 1] {
+            if v + d >= 0 {
+                set.insert(v + d);
+            }
+        }
+        knobs.push(Knob {
+            name: "spec-draft-n-max".into(),
+            choices: set.iter().map(|n| n.to_string()).collect(),
+        });
+    }
+    // t: thread count ± 2/4 (decode speed follows the core count on a loaded box)
+    if let Some(v) = tuner::find_flag_value(tokens, "t").and_then(|s| s.parse::<i64>().ok()) {
+        let mut set = BTreeSet::new();
+        for d in [-4i64, -2, 0, 2, 4] {
+            if v + d >= 1 {
+                set.insert(v + d);
+            }
+        }
+        knobs.push(Knob {
+            name: "t".into(),
+            choices: set.iter().map(|n| n.to_string()).collect(),
+        });
+    }
+    // ngl: GPU layers ± 4/8 (the VRAM/speed trade-off axis)
+    if let Some(v) = tuner::find_flag_value(tokens, "ngl").and_then(|s| s.parse::<i64>().ok()) {
+        let mut set = BTreeSet::new();
+        for d in [-8i64, -4, 0, 4, 8] {
+            if v + d >= 0 {
+                set.insert(v + d);
+            }
+        }
+        knobs.push(Knob {
+            name: "ngl".into(),
+            choices: set.iter().map(|n| n.to_string()).collect(),
+        });
+    }
+    knobs.sort_by_key(|k| leverage_rank(&k.name));
     knobs
 }
 
-// ───────────────────────── RNG / VRAM sampling / idle check ─────────────────────────
-
-/// xorshift64*: seeded with nanos ^ pid — plenty for search, no rand crate needed.
-struct Rng(u64);
-
-impl Rng {
-    fn new() -> Rng {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x1234_5678);
-        Rng(nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    fn below(&mut self, n: usize) -> usize {
-        if n <= 1 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
-    }
-}
+// ───────────────────────── VRAM sampling / idle check ─────────────────────────
 
 /// Sample nvidia-smi peak VRAM in the background during probes (display only, no
 /// interception; an OOM naturally counts as a loss via the early process exit).
@@ -665,6 +728,581 @@ async fn check_idle(config_path: &str, model: &str) -> Result<()> {
         bail!("Relama is running model '{a}' and holding VRAM; unload it before tuning (or add --force to force)");
     }
     Ok(())
+}
+
+// ───────────────────────── Structured search (P3) ─────────────────────────
+
+/// Feasibility pre-check inputs: the GGUF, the archive calibration, and the card total.
+/// Built once per tune run; without any of them the pre-check is inert.
+struct Precheck {
+    info: GgufInfo,
+    calib: Calibration,
+    gpu_total: u64,
+}
+
+/// Outcome of one search round. consumed=false → no trial slot was used (dedup or
+/// pre-check skip); feasible=true → the candidate ran and produced a valid suite.
+#[derive(Debug, Clone, Copy)]
+struct RoundRes {
+    consumed: bool,
+    feasible: bool,
+}
+
+type Best = (f64, Vec<(String, String)>, TrialResult);
+
+/// Search state shared across the warm-start / ncmoe-scan / descent phases: the
+/// dedup set, the best-so-far, the archive records, the drift factor and the round
+/// counter live here so every phase drives the same trial runner.
+struct Search {
+    config_path: String,
+    model: String,
+    cmd_raw: String,
+    base: Suite,
+    gpu_total: Option<u64>,
+    health_timeout: u64,
+    reps: usize,
+    port_start: u16,
+    budget: usize,
+    precheck: Option<Precheck>,
+    /// Canonical params of the baseline cmd (the pre-check overlays combo values on it)
+    base_params: BTreeMap<String, String>,
+    tried: BTreeSet<String>,
+    best: Option<Best>,
+    records: Vec<serde_json::Value>,
+    drift: Option<f64>,
+    control_done: bool,
+    /// Consumed trial slots (dedup hits and pre-check skips don't count)
+    round: usize,
+    /// Baseline knob combo (the control round's combo); None when a knob has no
+    /// current value in cmd → no control round is inserted
+    ctrl_combo: Option<Vec<(String, String)>>,
+    force_control_at: Option<usize>,
+}
+
+impl Search {
+    /// Predicted VRAM peak (MiB) of a candidate combo, ignoring the ran-proof (pure
+    /// prediction). None when no prediction is possible (no GGUF / no -c / no GPU total).
+    fn predict_only(&self, combo: &[(String, String)]) -> Option<u64> {
+        let pc = self.precheck.as_ref()?;
+        let mut params = self.base_params.clone();
+        for (k, v) in combo {
+            params.insert(k.clone(), v.clone());
+        }
+        calibration::predict_peak_mib(&pc.info, &params, &pc.calib)
+    }
+
+    /// Whether the pre-check lets this combo through: no prediction, an archive event
+    /// that ran an equally demanding config (ran-proof), or a predicted peak under
+    /// the wall. The ran-proof overrides the prediction — measurement beats estimate.
+    fn precheck_ok(&self, combo: &[(String, String)]) -> bool {
+        let pc = match self.precheck.as_ref() {
+            Some(pc) => pc,
+            None => return true,
+        };
+        let mut params = self.base_params.clone();
+        for (k, v) in combo {
+            params.insert(k.clone(), v.clone());
+        }
+        let ctx = match params.get("c").and_then(|v| v.parse::<u64>().ok()) {
+            Some(c) => c,
+            None => return true, // no ctx in the params → no prediction → pass through
+        };
+        let ncmoe = params
+            .get("ncmoe")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let ngl = tuner::ngl_pressure(params.get("ngl").map(String::as_str));
+        if pc.calib.ran(ctx, ncmoe, ngl).is_some() {
+            return true;
+        }
+        match calibration::predict_peak_mib(&pc.info, &params, &pc.calib) {
+            Some(peak) => peak + VRAM_WALL_MARGIN_MIB < pc.gpu_total,
+            None => true,
+        }
+    }
+
+    /// Run one search round: dedup, control substitution, pre-check skip, the trial
+    /// itself, archive recording, best tracking. This is the old random-loop body,
+    /// now driven by structured candidates instead of random draws.
+    async fn run(&mut self, combo: Vec<(String, String)>, is_control: bool) -> Result<RoundRes> {
+        let mut combo = combo;
+        let mut is_control = is_control;
+        // Control substitution: a combo equal to the baseline is the control round;
+        // otherwise force one at the midpoint (drift calibration).
+        if let Some(ctrl) = &self.ctrl_combo {
+            if !is_control && &combo == ctrl {
+                is_control = true;
+            } else if self.force_control_at == Some(self.round)
+                && !self.control_done
+                && !self.tried.contains(&key_of(ctrl))
+            {
+                combo = ctrl.clone();
+                is_control = true;
+            }
+        }
+        let key = key_of(&combo);
+        if !self.tried.insert(key.clone()) {
+            return Ok(RoundRes {
+                consumed: false,
+                feasible: false,
+            });
+        }
+        let params: HashMap<String, String> = combo.iter().cloned().collect();
+        // Feasibility pre-check (P3): predicted at/over the wall → skip the spawn
+        // entirely (saves the ~20s load + probe round); the ran-proof overrides.
+        if !is_control && !self.precheck_ok(&combo) {
+            let predicted = self
+                .predict_only(&combo)
+                .unwrap_or_else(|| self.gpu_total.unwrap_or(0));
+            println!(
+                "[skip {:>2}] {key} predicted peak {predicted} MiB at the wall ({} MiB); not spawned",
+                self.round + 1,
+                self.gpu_total.unwrap_or(0)
+            );
+            record_trial(
+                &self.config_path,
+                &self.model,
+                &apply_combo(&self.cmd_raw, &combo),
+                archive::Outcome::Fail,
+                None,
+                self.gpu_total,
+                Some(&format!(
+                    "pre-check: predicted peak {predicted} MiB within {VRAM_WALL_MARGIN_MIB} MiB of the wall; not spawned"
+                )),
+            );
+            self.records.push(serde_json::json!({
+                "i": self.round + 1, "params": params, "outcome": "skipped",
+                "score": BAD_SCORE, "predicted_peak_mib": predicted,
+            }));
+            return Ok(RoundRes {
+                consumed: false,
+                feasible: false,
+            });
+        }
+        // The trial must actually run its own candidate: apply the combo to the
+        // baseline cmd here. A control round's combo equals the baseline values,
+        // so this reproduces cmd_raw unchanged.
+        let trial_cmd = apply_combo(&self.cmd_raw, &combo);
+        let i = self.round;
+        if is_control {
+            print!(
+                "[control {:>2}/{}] {key} (baseline control round)... ",
+                i + 1,
+                self.budget
+            );
+        } else {
+            print!("[trial {:>2}/{}] {key} ... ", i + 1, self.budget);
+        }
+        std::io::Write::flush(&mut std::io::stdout()).ok();
+
+        let gate = if is_control {
+            None
+        } else if self.round >= FULL_WARMUP_TRIALS && self.best.is_some() {
+            Some(PRUNE_RATIO)
+        } else {
+            None
+        };
+        let t0 = std::time::Instant::now();
+        let port = alloc_free_port(self.port_start)?;
+        let res = match run_trial(
+            &trial_cmd,
+            port,
+            self.health_timeout,
+            self.reps,
+            gate,
+            self.base.decode,
+        )
+        .await
+        {
+            Ok(tr) if tr.pruned => {
+                let ratio = tr.suite.decode / self.base.decode;
+                println!("✗ pruned (quick decode ratio {ratio:.2} < {PRUNE_RATIO})");
+                record_trial(
+                    &self.config_path,
+                    &self.model,
+                    &trial_cmd,
+                    archive::Outcome::Pruned,
+                    Some(&tr),
+                    self.gpu_total,
+                    Some(&format!(
+                        "pruned: quick decode ratio {ratio:.2} < {PRUNE_RATIO}"
+                    )),
+                );
+                self.records.push(serde_json::json!({
+                    "i": i + 1, "params": params, "outcome": "pruned",
+                    "score": BAD_SCORE, "quick_decode_ratio": ratio,
+                    "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                }));
+                RoundRes {
+                    consumed: true,
+                    feasible: true,
+                }
+            }
+            Ok(tr) if at_vram_wall(tr.peak_mib, self.gpu_total) => {
+                println!(
+                    "✗ peak VRAM {} MiB at the wall (limit {} MiB); scored as a loss",
+                    tr.peak_mib,
+                    self.gpu_total.unwrap_or(0)
+                );
+                record_trial(
+                    &self.config_path,
+                    &self.model,
+                    &trial_cmd,
+                    archive::Outcome::Fail,
+                    Some(&tr),
+                    self.gpu_total,
+                    Some(&format!(
+                        "vram wall: peak {} MiB within {} MiB of {} MiB total",
+                        tr.peak_mib,
+                        VRAM_WALL_MARGIN_MIB,
+                        self.gpu_total.unwrap_or(0)
+                    )),
+                );
+                self.records.push(serde_json::json!({
+                    "i": i + 1, "params": params, "outcome": "vram_wall", "score": BAD_SCORE,
+                    "peak_mem_mb": tr.peak_mib,
+                    "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                }));
+                RoundRes {
+                    consumed: true,
+                    feasible: false,
+                }
+            }
+            Ok(tr) if is_control => {
+                let d = tr.suite.score(&self.base);
+                self.drift = Some(d);
+                self.control_done = true;
+                println!("✓ control round: score={d:.3} = environment drift factor; later scores are divided by it");
+                record_trial(
+                    &self.config_path,
+                    &self.model,
+                    &trial_cmd,
+                    archive::Outcome::Ok,
+                    Some(&tr),
+                    self.gpu_total,
+                    Some("control round (drift factor)"),
+                );
+                self.records.push(serde_json::json!({"i": i + 1, "params": params, "outcome": "control", "score": d, "peak_mem_mb": tr.peak_mib}));
+                RoundRes {
+                    consumed: true,
+                    feasible: true,
+                }
+            }
+            Ok(tr) => {
+                let raw = tr.suite.score(&self.base);
+                let score = raw / self.drift.unwrap_or(1.0);
+                // Grab display values first; best moves tr later
+                let decode_tps = (tr.suite.decode * 10.0).round() / 10.0;
+                let prefill_tps = (tr.suite.prefill * 10.0).round() / 10.0;
+                let peak_mib = tr.peak_mib;
+                println!(
+                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  peak VRAM={} MiB  {:.0}s",
+                    tr.suite.decode / self.base.decode,
+                    tr.suite.prefill / self.base.prefill,
+                    peak_mib,
+                    t0.elapsed().as_secs_f64(),
+                );
+                record_trial(
+                    &self.config_path,
+                    &self.model,
+                    &trial_cmd,
+                    archive::Outcome::Ok,
+                    Some(&tr),
+                    self.gpu_total,
+                    None,
+                );
+                let better = self
+                    .best
+                    .as_ref()
+                    .map(|(bs, _, _)| score > *bs)
+                    .unwrap_or(true);
+                if better {
+                    println!("       ↑ new best");
+                    self.best = Some((score, combo, tr));
+                }
+                self.records.push(serde_json::json!({
+                    "i": i + 1, "params": params, "outcome": "ok", "score": score,
+                    "raw_score": raw,
+                    "decode_tps": decode_tps,
+                    "prefill_tps": prefill_tps,
+                    "peak_mem_mb": peak_mib,
+                    "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                }));
+                RoundRes {
+                    consumed: true,
+                    feasible: true,
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let first_line = msg.lines().next().unwrap_or("unknown error").to_string();
+                println!("✗ failed: {first_line}");
+                let outcome = if msg.to_lowercase().contains("out of memory") {
+                    archive::Outcome::Oom
+                } else {
+                    archive::Outcome::Fail
+                };
+                record_trial(
+                    &self.config_path,
+                    &self.model,
+                    &trial_cmd,
+                    outcome,
+                    None,
+                    self.gpu_total,
+                    Some(&first_line),
+                );
+                self.records.push(serde_json::json!({
+                    "i": i + 1, "params": params, "outcome": "failed",
+                    "score": BAD_SCORE, "error": first_line,
+                }));
+                RoundRes {
+                    consumed: true,
+                    feasible: false,
+                }
+            }
+        };
+        self.round += 1;
+        // Inter-round cooldown against thermal throttling
+        if self.round < self.budget {
+            tokio::time::sleep(COOLDOWN).await;
+        }
+        Ok(res)
+    }
+}
+
+/// Warm start (P3): the archive's best past trial for this model (by decode ratio vs
+/// the current baseline) mapped onto the knob space. None when the archive is empty
+/// or a knob's past value is missing / outside the candidate set.
+fn warm_start_combo(
+    knobs: &[Knob],
+    base_decode: f64,
+    config_path: &str,
+    model: &str,
+    model_path: &str,
+    gpu_total: Option<u64>,
+) -> Option<Vec<(String, String)>> {
+    let mut best: Option<(f64, BTreeMap<String, String>)> = None;
+    for e in archive::load_events(config_path) {
+        if e.kind != archive::EventKind::Trial || e.outcome != archive::Outcome::Ok {
+            continue;
+        }
+        if e.model != model || e.model_path != model_path {
+            continue;
+        }
+        if let (Some(g), Some(t)) = (e.env.gpu_total_mib, gpu_total) {
+            if g != t {
+                continue;
+            }
+        }
+        let d = e.measured.decode_tps.unwrap_or(0.0);
+        if d <= 0.0 || base_decode <= 0.0 {
+            continue;
+        }
+        let ratio = d / base_decode;
+        if best.as_ref().map(|(b, _)| ratio > *b).unwrap_or(true) {
+            best = Some((ratio, e.params.clone()));
+        }
+    }
+    let (_, params) = best?;
+    let mut combo = Vec::with_capacity(knobs.len());
+    for k in knobs {
+        let v = params.get(&k.name)?;
+        if !k.choices.iter().any(|c| c == v) {
+            return None;
+        }
+        combo.push((k.name.clone(), v.clone()));
+    }
+    combo.sort();
+    Some(combo)
+}
+
+/// Knob values ordered by proximity to the current value (numeric knobs), so the
+/// nearest candidates are tried first; non-numeric knobs keep declaration order.
+fn ordered_choices(k: &Knob, cur: Option<&str>) -> Vec<String> {
+    let cur_v = cur.and_then(|c| c.parse::<i64>().ok());
+    let vals: Option<Vec<i64>> = k.choices.iter().map(|c| c.parse::<i64>().ok()).collect();
+    match (cur_v, vals) {
+        (Some(c), Some(cs)) => {
+            let mut pairs: Vec<(i64, String)> = cs
+                .iter()
+                .zip(k.choices.iter())
+                .map(|(v, s)| ((v - c).abs(), s.clone()))
+                .collect();
+            pairs.sort_by_key(|(d, _)| *d);
+            pairs.into_iter().map(|(_, s)| s).collect()
+        }
+        _ => k.choices.clone(),
+    }
+}
+
+/// Phase ②: ncmoe monotonic scan. Decode speed rises as ncmoe falls (fewer experts
+/// on the CPU) while feasibility falls with it, so the optimum is the smallest ncmoe
+/// that still runs. With a trusted prediction the boundary is probed directly (2-3
+/// probes); otherwise a binary search over the values (~log2 probes) finds it.
+async fn ncmoe_scan(s: &mut Search, knob: &Knob, base_combo: &[(String, String)]) -> Result<()> {
+    let mut vals: Vec<i64> = knob.choices.iter().filter_map(|c| c.parse().ok()).collect();
+    vals.sort_unstable();
+    vals.dedup();
+    if vals.is_empty() {
+        return Ok(());
+    }
+    let mk = |v: i64| -> Vec<(String, String)> {
+        let mut c = base_combo.to_vec();
+        match c.iter_mut().find(|(k, _)| k == "ncmoe") {
+            Some(slot) => slot.1 = v.to_string(),
+            None => c.push(("ncmoe".to_string(), v.to_string())),
+        }
+        c.sort();
+        c
+    };
+    // The baseline ran, so a prediction that puts the baseline itself over the wall
+    // is unreliable → fall back to measurement.
+    let gpu_total = s.gpu_total.unwrap_or(0);
+    let baseline_fits = s
+        .predict_only(base_combo)
+        .map(|p| p + VRAM_WALL_MARGIN_MIB < gpu_total)
+        .unwrap_or(false);
+    // Predicted boundary: smallest value whose predicted peak stays under the wall
+    let boundary = if baseline_fits {
+        vals.iter().position(|v| {
+            s.predict_only(&mk(*v))
+                .map(|p| p + VRAM_WALL_MARGIN_MIB < gpu_total)
+                .unwrap_or(false)
+        })
+    } else {
+        None
+    };
+    match boundary {
+        Some(b) => {
+            // probe the predicted boundary; if it runs, step down while it keeps running
+            if s.run(mk(vals[b]), false).await?.feasible {
+                let mut i = b;
+                while i > 0 && s.round < s.budget {
+                    i -= 1;
+                    if !s.run(mk(vals[i]), false).await?.feasible {
+                        break;
+                    }
+                }
+            } else {
+                // prediction said it fits but it didn't → binary search from scratch
+                binary_scan(s, &vals, &mk).await?;
+            }
+        }
+        // No trusted prediction → binary search by measurement. (A trusted prediction
+        // with no feasible boundary means every candidate is predicted over the wall —
+        // nothing worth probing.)
+        None if !baseline_fits || !s.precheck.is_some() => {
+            binary_scan(s, &vals, &mk).await?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Binary search for the smallest feasible ncmoe (monotonic: smaller = faster but
+/// heavier). Returns nothing when no value is feasible; the probed-feasible minimum
+/// is tracked by the caller through `best`.
+async fn binary_scan(
+    s: &mut Search,
+    vals: &[i64],
+    mk: &dyn Fn(i64) -> Vec<(String, String)>,
+) -> Result<()> {
+    let mut lo = 0usize;
+    let mut hi = vals.len();
+    while lo < hi && s.round < s.budget {
+        let mid = (lo + hi) / 2;
+        let res = s.run(mk(vals[mid]), false).await?;
+        // A pre-check skip counts as infeasible: the prediction says over the wall
+        // and no ran-proof contradicted it. (It also guarantees progress — a skipped
+        // probe can never leave lo/hi unchanged and spin.)
+        if !res.consumed || !res.feasible {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(())
+}
+
+/// Phase ③: coordinate descent over the remaining knobs in leverage order, from the
+/// best point found so far. One sweep tries each knob's other values (nearest first);
+/// sweeps repeat while a sweep improves the best (max 3 sweeps, budget-capped).
+async fn descent(s: &mut Search, knobs: &[Knob]) -> Result<()> {
+    let mut point = s
+        .best
+        .as_ref()
+        .map(|(_, c, _)| c.clone())
+        .unwrap_or_else(|| s.ctrl_combo.clone().unwrap_or_default());
+    let mut sweep = 0;
+    let mut improved = true;
+    while improved && sweep < 3 && s.round < s.budget {
+        improved = false;
+        sweep += 1;
+        for k in knobs {
+            if k.name == "ncmoe" {
+                continue; // the monotonic scan settled it
+            }
+            if s.round >= s.budget {
+                break;
+            }
+            let cur = point
+                .iter()
+                .find(|(n, _)| *n == k.name)
+                .map(|(_, v)| v.clone());
+            for cand in ordered_choices(k, cur.as_deref()) {
+                if Some(cand.as_str()) == cur.as_deref() {
+                    continue;
+                }
+                if s.round >= s.budget {
+                    break;
+                }
+                let mut combo = point.clone();
+                match combo.iter_mut().find(|(n, _)| *n == k.name) {
+                    Some(slot) => slot.1 = cand.clone(),
+                    None => combo.push((k.name.clone(), cand.clone())),
+                }
+                combo.sort();
+                let before = s
+                    .best
+                    .as_ref()
+                    .map(|(bs, _, _)| *bs)
+                    .unwrap_or(f64::NEG_INFINITY);
+                s.run(combo, false).await?;
+                let after = s
+                    .best
+                    .as_ref()
+                    .map(|(bs, _, _)| *bs)
+                    .unwrap_or(f64::NEG_INFINITY);
+                if after > before {
+                    point = s.best.as_ref().map(|(_, c, _)| c.clone()).unwrap_or(point);
+                    improved = true;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the pre-check inputs once per tune run (P3). Any missing piece → None:
+/// without a GGUF, without a GPU total, or without a probe the pre-check stays inert
+/// and every candidate gets spawned (fail-open, like everything else here). The
+/// calibration is read after the baseline ran, so the ran-proof list covers the
+/// baseline configuration itself.
+async fn build_precheck(
+    config_path: &str,
+    model_id: &str,
+    model_path: &str,
+    gpu_total: Option<u64>,
+) -> Option<Precheck> {
+    let gpu_total = gpu_total?;
+    let info = tuner::parse_gguf(model_path).ok()?;
+    let hw = tuner::probe_hardware().await;
+    let calib = calibration::calibrate(config_path, model_id, model_path, &info, &hw);
+    Some(Precheck {
+        info,
+        calib,
+        gpu_total,
+    })
 }
 
 // ───────────────────────── Main flow ─────────────────────────
@@ -783,6 +1421,8 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
                 ks.push(k);
             }
         }
+        // Search in leverage order (P3): the biggest-win knobs first
+        ks.sort_by_key(|k| leverage_rank(&k.name));
         ks
     };
     let health_timeout = cfg.health_check_timeout;
@@ -859,257 +1499,121 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         }
     }
 
-    // 4) Search loop: random combos; full probes for the first FULL_WARMUP_TRIALS rounds, quick-probe pruning after
-    type Best = (f64, Vec<(String, String)>, TrialResult);
-    let mut rng = Rng::new();
-    let mut tried: BTreeSet<String> = BTreeSet::new();
-    let mut best: Option<Best> = None;
-    let mut records: Vec<serde_json::Value> = Vec::new();
-
-    // Drift calibration: force a control round at the midpoint (trials>=4) or when the
-    // baseline combo is drawn at random; its measured score is the environment drift
-    // factor, and every later score is divided by it
+    // 4) Structured search (P3): warm start from the archive, then the ncmoe
+    // monotonic scan, then coordinate descent in leverage order. Skipped rounds
+    // (predicted over the wall) do not consume trial budget. The pre-check reads
+    // the archive after the baseline ran, so the ran-proof covers the baseline.
+    let precheck = build_precheck(config_path, &args.model, &model_path, gpu_total).await;
+    let base_decode = base.suite.decode;
+    let base_prefill = base.suite.prefill;
+    let base_peak = base.peak_mib;
     let ctrl_combo = baseline_combo(&knobs, &base_args);
-    let ctrl_key = ctrl_combo.as_ref().map(|bc| key_of(bc));
-    let force_control_at = if args.trials >= 4 {
-        Some(args.trials / 2)
-    } else {
-        None
+    let mut search = Search {
+        config_path: config_path.to_string(),
+        model: args.model.clone(),
+        cmd_raw: cmd_raw.clone(),
+        base: base.suite,
+        gpu_total,
+        health_timeout,
+        reps: args.reps,
+        port_start: args.port_start,
+        budget: args.trials,
+        precheck,
+        base_params: archive::param_map(&cmd_raw),
+        tried: BTreeSet::new(),
+        best: None,
+        records: Vec::new(),
+        drift: None,
+        control_done: false,
+        round: 0,
+        ctrl_combo,
+        force_control_at: if args.trials >= 4 {
+            Some(args.trials / 2)
+        } else {
+            None
+        },
     };
-    let mut drift: Option<f64> = None;
-    let mut control_done = false;
 
-    for i in 0..args.trials {
-        // Draw a random candidate combo (dedup; 30 straight duplicates means the space is nearly exhausted — stop early)
-        let mut combo: Vec<(String, String)> = Vec::new();
-        let mut fresh = false;
-        let mut key = String::new();
-        for _ in 0..30 {
-            combo.clear();
-            for k in &knobs {
-                combo.push((
-                    k.name.clone(),
-                    k.choices[rng.below(k.choices.len())].clone(),
-                ));
-            }
-            combo.sort();
-            key = combo
-                .iter()
-                .map(|(a, b)| format!("{a}={b}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            fresh = tried.insert(key.clone());
-            if fresh {
-                break;
-            }
-        }
-        if !fresh {
-            println!("[search] all candidate combos exhausted; finishing early");
-            break;
-        }
-        let mut is_control = false;
-        if let (Some(bc), Some(ck)) = (&ctrl_combo, &ctrl_key) {
-            if *bc == combo {
-                is_control = true;
-            } else if force_control_at == Some(i) && !control_done && !tried.contains(ck) {
-                combo.clear();
-                combo.extend_from_slice(bc);
-                key = ck.clone();
-                tried.insert(key.clone());
-                is_control = true;
-            }
-        }
-        let params: HashMap<String, String> = combo.iter().cloned().collect();
-        // The trial must actually run its own candidate: apply the combo to the
-        // baseline cmd here. Previously the drawn combo was only printed and
-        // scored — every round launched the baseline. The control round's combo
-        // equals the baseline values, so this reproduces cmd_raw unchanged.
-        let trial_cmd = apply_combo(&cmd_raw, &combo);
-        if is_control {
-            print!(
-                "[control {:>2}/{}] {key} (baseline control round)... ",
-                i + 1,
-                args.trials
-            );
-        } else {
-            print!("[trial {:>2}/{}] {key} ... ", i + 1, args.trials);
-        }
-        std::io::Write::flush(&mut std::io::stdout()).ok();
-
-        let gate = if is_control {
-            None
-        } else if i >= FULL_WARMUP_TRIALS && best.is_some() {
-            Some(PRUNE_RATIO)
-        } else {
-            None
-        };
-        let t0 = std::time::Instant::now();
-        let port = alloc_free_port(args.port_start)?;
-        match run_trial(
-            &trial_cmd,
-            port,
-            health_timeout,
-            args.reps,
-            gate,
-            base.suite.decode,
-        )
-        .await
-        {
-            Ok(tr) if tr.pruned => {
-                let ratio = tr.suite.decode / base.suite.decode;
-                println!("✗ pruned (quick decode ratio {ratio:.2} < {PRUNE_RATIO})");
-                record_trial(
-                    config_path,
-                    &args.model,
-                    &trial_cmd,
-                    archive::Outcome::Pruned,
-                    Some(&tr),
-                    gpu_total,
-                    Some(&format!(
-                        "pruned: quick decode ratio {ratio:.2} < {PRUNE_RATIO}"
-                    )),
-                );
-                records.push(serde_json::json!({
-                    "i": i + 1, "params": params, "outcome": "pruned",
-                    "score": BAD_SCORE, "quick_decode_ratio": ratio,
-                    "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-                }));
-            }
-            Ok(tr) if at_vram_wall(tr.peak_mib, gpu_total) => {
-                println!(
-                    "✗ peak VRAM {} MiB at the wall (limit {} MiB); scored as a loss",
-                    tr.peak_mib,
-                    gpu_total.unwrap_or(0)
-                );
-                record_trial(
-                    config_path,
-                    &args.model,
-                    &trial_cmd,
-                    archive::Outcome::Fail,
-                    Some(&tr),
-                    gpu_total,
-                    Some(&format!(
-                        "vram wall: peak {} MiB within {} MiB of {} MiB total",
-                        tr.peak_mib,
-                        VRAM_WALL_MARGIN_MIB,
-                        gpu_total.unwrap_or(0)
-                    )),
-                );
-                records.push(serde_json::json!({
-                    "i": i + 1, "params": params, "outcome": "vram_wall", "score": BAD_SCORE,
-                    "peak_mem_mb": tr.peak_mib,
-                    "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-                }));
-            }
-            Ok(tr) if is_control => {
-                let d = tr.suite.score(&base.suite);
-                drift = Some(d);
-                control_done = true;
-                println!("✓ control round: score={d:.3} = environment drift factor; later scores are divided by it");
-                record_trial(
-                    config_path,
-                    &args.model,
-                    &trial_cmd,
-                    archive::Outcome::Ok,
-                    Some(&tr),
-                    gpu_total,
-                    Some("control round (drift factor)"),
-                );
-                records.push(serde_json::json!({"i": i + 1, "params": params, "outcome": "control", "score": d, "peak_mem_mb": tr.peak_mib}));
-            }
-            Ok(tr) => {
-                let raw = tr.suite.score(&base.suite);
-                let score = raw / drift.unwrap_or(1.0);
-                // Grab display values first; best moves tr later
-                let decode_tps = (tr.suite.decode * 10.0).round() / 10.0;
-                let prefill_tps = (tr.suite.prefill * 10.0).round() / 10.0;
-                let peak_mib = tr.peak_mib;
-                println!(
-                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  peak VRAM={} MiB  {:.0}s",
-                    tr.suite.decode / base.suite.decode,
-                    tr.suite.prefill / base.suite.prefill,
-                    peak_mib,
-                    t0.elapsed().as_secs_f64(),
-                );
-                record_trial(
-                    config_path,
-                    &args.model,
-                    &trial_cmd,
-                    archive::Outcome::Ok,
-                    Some(&tr),
-                    gpu_total,
-                    None,
-                );
-                let better = best.as_ref().map(|(bs, _, _)| score > *bs).unwrap_or(true);
-                if better {
-                    println!("       ↑ new best");
-                    best = Some((score, combo, tr));
-                }
-                records.push(serde_json::json!({
-                    "i": i + 1, "params": params, "outcome": "ok", "score": score,
-                    "raw_score": raw,
-                    "decode_tps": decode_tps,
-                    "prefill_tps": prefill_tps,
-                    "peak_mem_mb": peak_mib,
-                    "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-                }));
-            }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                let first_line = msg.lines().next().unwrap_or("unknown error").to_string();
-                println!("✗ failed: {first_line}");
-                let outcome = if msg.to_lowercase().contains("out of memory") {
-                    archive::Outcome::Oom
-                } else {
-                    archive::Outcome::Fail
-                };
-                record_trial(
-                    config_path,
-                    &args.model,
-                    &trial_cmd,
-                    outcome,
-                    None,
-                    gpu_total,
-                    Some(&first_line),
-                );
-                records.push(serde_json::json!({
-                    "i": i + 1, "params": params, "outcome": "failed",
-                    "score": BAD_SCORE, "error": first_line,
-                }));
-            }
-        }
-        // Inter-round cooldown against thermal throttling
-        if i + 1 < args.trials {
-            tokio::time::sleep(COOLDOWN).await;
-        }
+    // 4a) Warm start: the archive's best past trial for this model, mapped onto the
+    // current knob space. When it equals the baseline combo it runs as the control
+    // round (drift factor) — the old forced-control behavior, without re-drawing.
+    if let Some(warm) = warm_start_combo(
+        &knobs,
+        base_decode,
+        config_path,
+        &args.model,
+        &model_path,
+        gpu_total,
+    ) {
+        let is_ctrl = search
+            .ctrl_combo
+            .as_ref()
+            .map(|c| *c == warm)
+            .unwrap_or(false);
+        search.run(warm, is_ctrl).await?;
     }
 
+    // 4b) ncmoe monotonic scan: decode speed rises as ncmoe falls (fewer experts on
+    // the CPU) while feasibility falls with it, so the optimum is the smallest
+    // ncmoe that still runs. Trusted prediction → probe the boundary (2-3 rounds);
+    // otherwise binary search (~log2 rounds).
+    if let Some(k) = knobs.iter().find(|k| k.name == "ncmoe") {
+        let base_combo = search.ctrl_combo.clone().unwrap_or_default();
+        ncmoe_scan(&mut search, k, &base_combo).await?;
+    }
+
+    // 4c) Coordinate descent over the remaining knobs in leverage order, from the
+    // best point found so far; sweeps repeat while a sweep improves it.
+    descent(&mut search, &knobs).await?;
+
     // 5) Summary: persist regardless of a winner (failure records help debugging)
-    let (n_ok, n_bad, n_pruned, n_wall, n_ctrl) = {
-        let ok = records.iter().filter(|r| r["outcome"] == "ok").count();
-        let bad = records.iter().filter(|r| r["outcome"] == "failed").count();
-        let pr = records.iter().filter(|r| r["outcome"] == "pruned").count();
-        let wall = records
+    let (n_ok, n_bad, n_pruned, n_wall, n_ctrl, n_skip) = {
+        let ok = search
+            .records
+            .iter()
+            .filter(|r| r["outcome"] == "ok")
+            .count();
+        let bad = search
+            .records
+            .iter()
+            .filter(|r| r["outcome"] == "failed")
+            .count();
+        let pr = search
+            .records
+            .iter()
+            .filter(|r| r["outcome"] == "pruned")
+            .count();
+        let wall = search
+            .records
             .iter()
             .filter(|r| r["outcome"] == "vram_wall")
             .count();
-        let ctrl = records.iter().filter(|r| r["outcome"] == "control").count();
-        (ok, bad, pr, wall, ctrl)
+        let ctrl = search
+            .records
+            .iter()
+            .filter(|r| r["outcome"] == "control")
+            .count();
+        let skip = search
+            .records
+            .iter()
+            .filter(|r| r["outcome"] == "skipped")
+            .count();
+        (ok, bad, pr, wall, ctrl, skip)
     };
     let run = serde_json::json!({
         "at": now_unix(),
         "model": args.model,
         "model_path": model_path,
         "base_cmd": cmd_raw,
-        "base_decode_tps": (base.suite.decode * 10.0).round() / 10.0,
-        "base_prefill_tps": (base.suite.prefill * 10.0).round() / 10.0,
-        "base_peak_mem_mb": base.peak_mib,
+        "base_decode_tps": (base_decode * 10.0).round() / 10.0,
+        "base_prefill_tps": (base_prefill * 10.0).round() / 10.0,
+        "base_peak_mem_mb": base_peak,
         "base_warmup": serde_json::json!({"decode_tps": (warm.suite.decode * 10.0).round() / 10.0, "prefill_tps": (warm.suite.prefill * 10.0).round() / 10.0, "peak_mem_mb": warm.peak_mib}),
         "gpu_total_mem_mb": gpu_total,
-        "drift": drift,
+        "drift": search.drift,
         "knobs": knobs.iter().map(|k| (k.name.clone(), k.choices.clone())).collect::<HashMap<_, _>>(),
-        "trials": records,
-        "best": best.as_ref().map(|(s, c, tr)| serde_json::json!({
+        "trials": search.records,
+        "best": search.best.as_ref().map(|(s, c, tr)| serde_json::json!({
             "score": s, "params": c,
             "decode_tps": (tr.suite.decode * 10.0).round() / 10.0,
             "prefill_tps": (tr.suite.prefill * 10.0).round() / 10.0,
@@ -1123,26 +1627,26 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     println!("\n════════ tuning complete ════════");
     println!(
         "baseline  : decode {:.1} t/s, prefill {:.0} t/s",
-        base.suite.decode, base.suite.prefill
+        base_decode, base_prefill
     );
     println!(
-        "results   : {n_ok} valid / {n_bad} failed / {n_pruned} pruned / {n_wall} vram-wall / {n_ctrl} control (history saved to relama-tuner.json)"
+        "results   : {n_ok} valid / {n_bad} failed / {n_pruned} pruned / {n_wall} vram-wall / {n_ctrl} control / {n_skip} skipped (history saved to relama-tuner.json)"
     );
-    if let Some(d) = drift {
+    if let Some(d) = search.drift {
         println!(
             "drift calibration: control round measured {d:.3}; valid scores were divided by it"
         );
     }
-    let Some((best_score, best_combo, best_tr)) = best else {
+    let Some((best_score, best_combo, best_tr)) = search.best else {
         bail!("no round produced a valid result; check the model and parameters (failure reasons in the output above and relama-tuner.json)");
     };
     println!(
         "best      : score={best_score:.3}  {}  decode {:.1} t/s ({:.2}x)  prefill {:.0} t/s ({:.2}x)  peak VRAM={} MiB",
         best_combo.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(" "),
         best_tr.suite.decode,
-        best_tr.suite.decode / base.suite.decode,
+        best_tr.suite.decode / base_decode,
         best_tr.suite.prefill,
-        best_tr.suite.prefill / base.suite.prefill,
+        best_tr.suite.prefill / base_prefill,
         best_tr.peak_mib,
     );
 
@@ -1266,14 +1770,286 @@ mod tests {
     }
 
     #[test]
-    fn rng_below_in_bounds() {
-        let mut r = Rng::new();
-        for _ in 0..1000 {
-            let v = r.below(5);
-            assert!(v < 5);
+    fn ordered_choices_numeric_nearest_first() {
+        let k = Knob {
+            name: "ncmoe".into(),
+            choices: vec![
+                "4".into(),
+                "8".into(),
+                "12".into(),
+                "16".into(),
+                "20".into(),
+            ],
+        };
+        // cur=10 → |v−10| order; ties keep declaration order (stable sort)
+        assert_eq!(
+            ordered_choices(&k, Some("10")),
+            vec![
+                "8".to_string(),
+                "12".to_string(),
+                "4".to_string(),
+                "16".to_string(),
+                "20".to_string()
+            ]
+        );
+        // non-numeric current (e.g. ctk=q8_0) → declaration order untouched
+        let kv = Knob {
+            name: "ctk".into(),
+            choices: vec!["f16".into(), "q8_0".into()],
+        };
+        assert_eq!(
+            ordered_choices(&kv, Some("q8_0")),
+            vec!["f16".to_string(), "q8_0".to_string()]
+        );
+        // no current value → declaration order
+        assert_eq!(ordered_choices(&k, None), k.choices);
+    }
+
+    #[test]
+    fn auto_knobs_sorted_by_leverage() {
+        let toks: Vec<String> = [
+            "llama-server",
+            "-m",
+            "x.gguf",
+            "-ncmoe",
+            "14",
+            "-ub",
+            "1024",
+            "-t",
+            "14",
+            "-ngl",
+            "40",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let knobs = auto_knobs(&toks);
+        let names: Vec<&str> = knobs.iter().map(|k| k.name.as_str()).collect();
+        // ncmoe first (biggest win), then ub, spec-draft-n-max (absent here), t, ngl
+        assert_eq!(names, vec!["ncmoe", "ub", "t", "ngl"]);
+    }
+
+    #[test]
+    fn leverage_rank_unknown_knobs_sort_last() {
+        assert!(leverage_rank("ncmoe") < leverage_rank("ub"));
+        assert!(leverage_rank("ub") < leverage_rank("zzz"));
+        assert!(leverage_rank("aaa") < leverage_rank("zzz")); // alphabetical within unknowns
+    }
+
+    #[test]
+    fn warm_start_combo_picks_best_decode_ratio() {
+        let dir = std::env::temp_dir().join(format!(
+            "relama-warm-test-{}-{}",
+            std::process::id(),
+            "warm"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfgp = dir.join("relama.yaml");
+        let cfg = cfgp.to_str().unwrap().to_string();
+        let knobs = vec![
+            Knob {
+                name: "ncmoe".into(),
+                choices: vec!["6".into(), "10".into(), "14".into(), "18".into()],
+            },
+            Knob {
+                name: "ub".into(),
+                choices: vec!["512".into(), "1024".into()],
+            },
+        ];
+        // Past trials for model "m" on the same GPU: ncmoe=18 slower, ncmoe=14 faster
+        for (cmd, tps) in [
+            ("llama-server -m /x.gguf -ncmoe 18 -ub 1024", 80.0),
+            ("llama-server -m /x.gguf -ncmoe 14 -ub 1024", 95.0),
+        ] {
+            archive::record(
+                &cfg,
+                archive::EventKind::Trial,
+                "m",
+                cmd,
+                archive::Outcome::Ok,
+                archive::Measured {
+                    decode_tps: Some(tps),
+                    ..Default::default()
+                },
+                archive::Env {
+                    gpu_total_mib: Some(16384),
+                    ..Default::default()
+                },
+                None,
+            );
         }
-        assert_eq!(r.below(1), 0);
-        assert_eq!(r.below(0), 0);
+        // A different model's trial must not leak in (higher tps would win otherwise)
+        archive::record(
+            &cfg,
+            archive::EventKind::Trial,
+            "other",
+            "llama-server -m /x.gguf -ncmoe 10 -ub 512",
+            archive::Outcome::Ok,
+            archive::Measured {
+                decode_tps: Some(200.0),
+                ..Default::default()
+            },
+            archive::Env {
+                gpu_total_mib: Some(16384),
+                ..Default::default()
+            },
+            None,
+        );
+        let combo = warm_start_combo(&knobs, 90.0, &cfg, "m", "/x.gguf", Some(16384)).unwrap();
+        // Best = ncmoe=14 (95/90 = 1.056 ratio beats 80/90 = 0.889)
+        assert_eq!(
+            combo,
+            vec![
+                ("ncmoe".to_string(), "14".to_string()),
+                ("ub".to_string(), "1024".to_string()),
+            ]
+        );
+        // A past value outside the candidate set → no warm start (fall through to scan)
+        let knobs2 = vec![
+            Knob {
+                name: "ncmoe".into(),
+                choices: vec!["6".into(), "10".into()],
+            },
+            Knob {
+                name: "ub".into(),
+                choices: vec!["512".into(), "1024".into()],
+            },
+        ];
+        assert!(warm_start_combo(&knobs2, 90.0, &cfg, "m", "/x.gguf", Some(16384)).is_none());
+        // Empty archive → None
+        let empty = std::env::temp_dir().join(format!(
+            "relama-warm-empty-{}-{}",
+            std::process::id(),
+            "empty"
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let empty_cfg = empty.join("relama.yaml");
+        assert!(warm_start_combo(
+            &knobs,
+            90.0,
+            empty_cfg.to_str().unwrap(),
+            "m",
+            "/x.gguf",
+            Some(16384)
+        )
+        .is_none());
+    }
+
+    /// Synthetic 40-block model: 8000 MiB layers, 4000 MiB experts (100 MiB/layer),
+    /// 8 KV heads × 256 dims, f16 → 160 KiB/token. Overhead: static COMPUTE_MIB.
+    fn info() -> GgufInfo {
+        GgufInfo {
+            version: 3,
+            architecture: "test".into(),
+            file_type: 23,
+            block_count: 40,
+            context_length: 131072,
+            head_count: 32,
+            head_count_kv: 8,
+            key_length: 128,
+            value_length: 128,
+            expert_count: Some(512),
+            tensor_count: 200,
+            weight_bytes: 12000 * 1024 * 1024,
+            layer_bytes: 8000 * 1024 * 1024,
+            tail_bytes: 0,
+            expert_bytes: 4000 * 1024 * 1024,
+            quant_name: "IQ4_XS".into(),
+            tensor_list: Vec::new(),
+        }
+    }
+
+    fn search_with_precheck(cfg: &str, gpu_total: u64, calib: Calibration) -> Search {
+        let cmd = "llama-server -m /x.gguf -c 4096 -ncmoe 18";
+        Search {
+            config_path: cfg.to_string(),
+            model: "m".into(),
+            cmd_raw: cmd.into(),
+            base: Suite {
+                decode: 90.0,
+                prefill: 1000.0,
+            },
+            gpu_total: Some(gpu_total),
+            health_timeout: 60,
+            reps: 3,
+            port_start: 18081,
+            budget: 6,
+            precheck: Some(Precheck {
+                info: info(),
+                calib,
+                gpu_total,
+            }),
+            base_params: archive::param_map(cmd),
+            tried: BTreeSet::new(),
+            best: None,
+            records: Vec::new(),
+            drift: None,
+            control_done: false,
+            round: 0,
+            ctrl_combo: None,
+            force_control_at: None,
+        }
+    }
+
+    #[test]
+    fn precheck_predicts_and_honors_ran_proof() {
+        let dir =
+            std::env::temp_dir().join(format!("relama-precheck-{}-{}", std::process::id(), "pc"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfgp = dir.join("relama.yaml");
+        let cfg = cfgp.to_str().unwrap().to_string();
+        // The archive proves ctx=4096 / ncmoe=18 ran OK on an 8000 MiB card
+        archive::record(
+            &cfg,
+            archive::EventKind::Trial,
+            "m",
+            "llama-server -m /x.gguf -c 4096 -ncmoe 18",
+            archive::Outcome::Ok,
+            archive::Measured {
+                peak_vram_mib: Some(7000),
+                ..Default::default()
+            },
+            archive::Env {
+                gpu_total_mib: Some(8000),
+                ..Default::default()
+            },
+            None,
+        );
+        let hw = tuner::Hardware {
+            ram_total_mb: 32768,
+            ram_free_mb: 16384,
+            phys_cores: 16,
+            vram_total_mb: Some(8000),
+            vram_free_mb: Some(7000),
+        };
+        let calib = calibration::calibrate(&cfg, "m", "/x.gguf", &info(), &hw);
+        // Calibration sees ≥1 ran-proof (ctx=4096, ncmoe=18); overhead needs ≥3 samples → static
+        assert!(calib.ran(4096, 14, 0).is_some());
+        assert!(calib.ran(131072, 6, 0).is_none());
+        let s = search_with_precheck(&cfg, 8000, calib);
+        // ncmoe=16 @ ctx=4096: predicted 6400+640+640=7680 < 8000−256 → pass by prediction
+        assert!(s.precheck_ok(&[("ncmoe".to_string(), "16".to_string())]));
+        // ncmoe=6 @ ctx=4096: predicted 7400+640+640=8680 over the wall, but the archive
+        // ran ncmoe=18 (less demand) → ran-proof overrides → pass
+        assert!(s.precheck_ok(&[("ncmoe".to_string(), "6".to_string())]));
+        // ncmoe=6 @ ctx=131072: predicted 7400+20480+640=28520 over the wall, no proof
+        // (ran-proof needs ctx ≥ 131072) → skip
+        assert!(!s.precheck_ok(&[
+            ("ncmoe".to_string(), "6".to_string()),
+            ("c".to_string(), "131072".to_string())
+        ]));
+        // Pure prediction (no ran-proof involved) matches the static-overhead estimate
+        assert_eq!(
+            s.predict_only(&[("ncmoe".to_string(), "16".to_string())]),
+            Some(7680)
+        );
+        // No precheck → everything passes (inert)
+        let mut s2 = search_with_precheck(&cfg, 8000, Calibration::default());
+        s2.precheck = None;
+        assert!(s2.precheck_ok(&[("ncmoe".to_string(), "0".to_string())]));
+        assert!(s2
+            .predict_only(&[("ncmoe".to_string(), "0".to_string())])
+            .is_none());
     }
 
     #[test]

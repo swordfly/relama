@@ -573,7 +573,9 @@ pub struct Estimate {
 /// Compute buffer empirical value: llama.cpp's compute buffer depends on the graph
 /// structure and cannot be derived precisely from the GGUF; with ubatch 512
 /// (including KV transfer buffers) it empirically lands around 0.5–0.7G.
-const COMPUTE_MIB: u64 = 640;
+/// Public: the calibration layer's peak prediction falls back to it when no calibrated
+/// overhead exists yet (cold start).
+pub const COMPUTE_MIB: u64 = 640;
 
 /// Flag alias table: any alias appearing in cmd counts as that parameter
 pub const FLAG_ALIASES: &[(&str, &[&str])] = &[
@@ -588,6 +590,16 @@ pub const FLAG_ALIASES: &[(&str, &[&str])] = &[
     ("lm", &["-lm", "--loading-mode", "--load-mode"]),
     ("b", &["-b", "--batch-size"]),
     ("ub", &["-ub", "--ubatch-size"]),
+    // -ot is a knob like any other (its value is a PATTERN=CPU list): recording it in the
+    // param map lets the archive prediction subtract the CPU-offloaded bytes, so -ot models
+    // (e.g. qwen4's per_layer_token_embd) can calibrate instead of being dropped as
+    // overpredicted.
+    ("ot", &["-ot", "--override-tensor"]),
+    // P3 search knobs (qwen4 spec-decode / MoE cache): canonical names double as the
+    // param-map keys and the --tune spec names
+    ("spec-draft-n-max", &["--spec-draft-n-max"]),
+    ("spec-type", &["--spec-type"]),
+    ("moe-cache-mib", &["--moe-cache-mib"]),
 ];
 
 /// Find a flag (aliases included) in a token list; return the token that follows it
@@ -625,29 +637,19 @@ pub fn set_flag(tokens: &mut Vec<String>, flag: &str, value: &str) {
     tokens.push(value.to_string());
 }
 
-/// Parse the `PATTERN=CPU` entries of -ot / --override-tensor and return the
-/// (layer tensor bytes, non-layer tensor bytes) moved to the CPU. PATTERN is
-/// matched against tensor names as a regex per llama.cpp semantics; invalid
-/// regexes degrade to substring matching.
-fn ot_cpu_offsets(info: &GgufInfo, tokens: &[String]) -> (u64, u64) {
+/// Parse one -ot / --override-tensor value (`PATTERN=CPU,PATTERN2=CPU`) and return the
+/// (layer tensor bytes, non-layer tensor bytes) it moves to the CPU. PATTERN is matched
+/// against tensor names as a regex per llama.cpp semantics; invalid regexes degrade to
+/// substring matching. Public: the calibration layer parses the recorded "ot" param value.
+pub fn ot_cpu_bytes(info: &GgufInfo, ot_value: &str) -> (u64, u64) {
     let mut pats: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if matches!(tokens[i].as_str(), "-ot" | "--override-tensor") {
-            if let Some(v) = tokens.get(i + 1) {
-                for part in v.split(',') {
-                    if let Some((p, val)) = part.split_once('=') {
-                        let (p, val) = (p.trim(), val.trim());
-                        if !p.is_empty() && val.eq_ignore_ascii_case("cpu") {
-                            pats.push(p.to_string());
-                        }
-                    }
-                }
+    for part in ot_value.split(',') {
+        if let Some((p, val)) = part.split_once('=') {
+            let (p, val) = (p.trim(), val.trim());
+            if !p.is_empty() && val.eq_ignore_ascii_case("cpu") {
+                pats.push(p.to_string());
             }
-            i += 2;
-            continue;
         }
-        i += 1;
     }
     if pats.is_empty() {
         return (0, 0);
@@ -668,6 +670,27 @@ fn ot_cpu_offsets(info: &GgufInfo, tokens: &[String]) -> (u64, u64) {
         }
     }
     (layer, tail)
+}
+
+/// Same, scanning a token list for -ot / --override-tensor occurrences (repeated flags
+/// are concatenated — llama.cpp treats them as one comma-separated list).
+fn ot_cpu_offsets(info: &GgufInfo, tokens: &[String]) -> (u64, u64) {
+    let mut vals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(tokens[i].as_str(), "-ot" | "--override-tensor") {
+            if let Some(v) = tokens.get(i + 1) {
+                vals.push(v);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if vals.is_empty() {
+        return (0, 0);
+    }
+    ot_cpu_bytes(info, &vals.join(","))
 }
 
 /// Recommend a set of startup parameters (without measured history). tokens is the current cmd token list.
@@ -1538,7 +1561,7 @@ mod tests {
         // a -c suggestion (if present) must be a usable value, never 0
         if let Some(c) = sug.iter().find(|s| s.flag == "c") {
             let cv: u64 = c.recommended.parse().unwrap();
-            assert!(cv >= 1024 && cv < 131072);
+            assert!((1024..131072).contains(&cv));
         }
     }
 
@@ -1585,7 +1608,7 @@ mod tests {
             .expect("expected a -c suggestion");
         let v: u64 = c.recommended.parse().unwrap();
         assert!(
-            v > 0 && v < 131072 && v % 256 == 0,
+            v > 0 && v < 131072 && v.is_multiple_of(256),
             "ctx should be a positive multiple of 256: {v}"
         );
         assert_eq!(est.max_ctx, v);
@@ -2008,7 +2031,7 @@ mod tests {
         mark_served(cfgp_s, "q4");
         let hist = load_success_history(cfgp_s, "q4");
         assert!(
-            hist[0].served == false,
+            !hist[0].served,
             "mark_served should only mark the newest record"
         );
         assert!(hist[1].served && hist[1].served_at.is_some());

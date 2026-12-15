@@ -20,9 +20,9 @@
 //!    the wall than predicted (→ the red line tightens the output).
 //!
 //! Sample filtering keeps calibration honest — only `Outcome::Ok` events for the same model id,
-//! same path and same GPU count. An event whose prediction overshoots the measurement (e.g. it
-//! used `-ot` CPU offload, which `param_map` cannot see) yields a negative overhead and is
-//! dropped — overprediction is the safe direction, underprediction is not.
+//! same path and same GPU count. An event whose prediction overshoots the measurement yields a
+//! negative overhead and is dropped — overprediction is the safe direction, underprediction is
+//! not. The prediction sees everything `param_map` records, `-ot` CPU offload included (P3).
 
 use std::collections::BTreeMap;
 
@@ -133,7 +133,9 @@ pub fn calibrate(
         calib.redline = h < REDLINE_MIB;
     }
 
-    // calibrated overhead term: peak − predicted(weights_gpu + KV), kept when ≥ 0
+    // calibrated overhead term: peak − predicted(weights_gpu + KV), kept when ≥ 0. The samples
+    // ARE the overhead term, so the static constant must not be subtracted here (that would
+    // fold it in twice and drop every sample below it).
     let mut samples: Vec<u64> = Vec::new();
     for e in &mine {
         let (Some(peak), Some(predicted)) =
@@ -159,10 +161,26 @@ pub fn calibrate(
     calib
 }
 
+/// Predicted VRAM peak (MiB) for a candidate parameter map: weights_gpu + KV + the overhead
+/// term (calibrated when available, else the static constant). Mirrors the suggest engine's
+/// memory model. P3: the tuning search uses it as a feasibility pre-check before spawning —
+/// a candidate predicted at/over the wall is skipped without a ~20s load + probe round.
+pub fn predict_peak_mib(
+    info: &GgufInfo,
+    params: &BTreeMap<String, String>,
+    calib: &Calibration,
+) -> Option<u64> {
+    let base = predict_gpu_bytes(info, params)?;
+    let oh = calib.overhead_mib.unwrap_or(tuner::COMPUTE_MIB) as f64 * 1024.0 * 1024.0;
+    Some(((base + oh) / (1024.0 * 1024.0)).round() as u64)
+}
+
 /// Predict the GPU bytes a recorded run would use, from GGUF + the event's params. Mirrors the
-/// suggest engine's static model but sees only what `param_map` captures: a run using `-ot`
-/// CPU offload gets overpredicted → negative overhead → dropped (safe direction). A missing
-/// -ngl assumes all layers on GPU — again overprediction only, never underprediction.
+/// suggest engine's static model (weights_gpu + KV, without the overhead term — that is what
+/// the samples measure) and sees everything `param_map` captures: the recorded "ot" value
+/// subtracts the CPU-offloaded bytes too, so -ot models (e.g. qwen4's per_layer_token_embd)
+/// calibrate instead of being dropped as overpredicted. A missing -ngl assumes all layers on
+/// GPU — overprediction only, never underprediction.
 fn predict_gpu_bytes(info: &GgufInfo, params: &BTreeMap<String, String>) -> Option<f64> {
     let ctx = params.get("c")?.parse::<u64>().ok()? as f64;
     let ncmoe = params
@@ -186,11 +204,17 @@ fn predict_gpu_bytes(info: &GgufInfo, params: &BTreeMap<String, String>) -> Opti
             }
         }
     }
+    let (ot_layer, ot_tail) = match params.get("ot") {
+        Some(v) => tuner::ot_cpu_bytes(info, v),
+        None => (0, 0),
+    };
+    let layer_gpu = layer_gpu.saturating_sub(ot_layer);
+    let tail_gpu = info.tail_bytes.saturating_sub(ot_tail);
     let kv_per_token = (info.block_count as f64)
         * (info.head_count_kv as f64)
         * ((info.key_length + info.value_length) as f64)
         * kv_bpe;
-    Some(layer_gpu as f64 + info.tail_bytes as f64 + kv_per_token * ctx)
+    Some(layer_gpu as f64 + tail_gpu as f64 + kv_per_token * ctx)
 }
 
 #[cfg(test)]
@@ -334,18 +358,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A prediction that overshoots the measurement (here: -ot CPU offload the param map
-    /// cannot see) yields negative overhead → dropped; the peak still feeds the ledger.
+    /// A prediction that overshoots the measurement yields negative overhead → dropped; the
+    /// peak still feeds the ledger. (P3: -ot is seen by the prediction now, so overshoot only
+    /// comes from noise or knobs the map cannot see.)
     #[test]
     fn negative_overhead_samples_are_dropped() {
         let (dir, cfgp) = tmp_cfg("neg");
-        let cmd = "llama-server -m /m/x.gguf -c 4096 -ncmoe 10 -ot blk.0.ffn_gate_exps=CPU";
+        let cmd = "llama-server -m /m/x.gguf -c 4096 -ncmoe 10";
         record_load(&cfgp, cmd, Some(7000), None); // predicted 7640 → overhead −640 → dropped
         record_load(&cfgp, cmd, Some(7000), None);
         let calib = calibrate(&cfgp, "m", "/m/x.gguf", &info(), &hw(16384));
         assert_eq!(calib.samples, 0);
         assert_eq!(calib.measured_peak_mib, Some(7000));
         assert_eq!(calib.headroom_mib, Some(16384 - 7000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The recorded "ot" value subtracts CPU-offloaded bytes from the prediction (P3): an
+    /// -ot model calibrates from real peaks instead of being dropped as overpredicted.
+    #[test]
+    fn ot_param_subtracts_cpu_offloaded_bytes() {
+        let (dir, cfgp) = tmp_cfg("ot");
+        let mut info_ot = info();
+        // one layer tensor the -ot pattern moves to the CPU (500 MiB)
+        info_ot
+            .tensor_list
+            .push(("blk.0.ffn_gate_exps".into(), 500 * 1024 * 1024));
+        let cmd = "llama-server -m /m/x.gguf -c 4096 -ncmoe 10 -ot blk.0.ffn_gate_exps=CPU";
+        // predicted 7640 − 500 (ot) = 7140; peak 7640 → overhead 500 → usable sample
+        record_load(&cfgp, cmd, Some(7640), None);
+        record_load(&cfgp, cmd, Some(7640), None);
+        record_load(&cfgp, cmd, Some(7640), None);
+        let calib = calibrate(&cfgp, "m", "/m/x.gguf", &info_ot, &hw(16384));
+        assert_eq!(calib.samples, 3);
+        assert_eq!(calib.overhead_mib, Some(500));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
