@@ -285,6 +285,112 @@ async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool)
     Ok(Suite { decode, prefill })
 }
 
+// ───────────────────────── Canary probes (P4 quality layer) ─────────────────────────
+
+/// Fixed canary prompts: temp 0, fixed seed; the output text is compared against the
+/// baseline outputs for quality drift. Short prompts and short generations keep the
+/// per-trial cost to a few seconds (the suite's 32k prefill is the expensive part).
+const CANARY_PROMPTS: &[&str] = &[
+    "Count from 1 to 20, one number per line, nothing else.",
+    "Write a one-line Python function that returns the sum of a list of integers. Code only.",
+    "List the seven days of the week in order as a JSON array. Output only the array.",
+];
+
+/// Fixed generation length for canaries — long enough to expose drift, short to stay cheap.
+const CANARY_MAX_TOKENS: u32 = 128;
+
+/// One canary generation: the probe() counterpart that parses the assistant text.
+async fn canary_generate(http: &reqwest::Client, base: &str, prompt: &str) -> Result<String> {
+    let payload = serde_json::json!({
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": CANARY_MAX_TOKENS,
+        "temperature": 0,
+        "seed": 1234,
+        "stream": false,
+    });
+    let resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload.to_string())
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .context("canary generation failed")?
+        .error_for_status()
+        .context("canary generation returned non-2xx")?;
+    let body = resp
+        .text()
+        .await
+        .context("failed to read canary response")?;
+    let v: serde_json::Value =
+        serde_json::from_str(&body).context("canary response is not JSON")?;
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_string)
+        .context("canary response has no message content")
+}
+
+/// Run all canaries; the first failure aborts the rest (an empty vec = no quality
+/// evidence, which degrades the gate to inactive rather than failing the trial).
+async fn run_canaries(http: &reqwest::Client, base: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in CANARY_PROMPTS {
+        match canary_generate(http, base, p).await {
+            Ok(t) => out.push(t),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Token consistency: longest common prefix of whitespace tokens over the shorter
+/// output; 1.0 = identical prefix, 0.0 = diverge at the first token (or one side empty).
+/// Greedy decoding amplifies tiny numerical differences into early divergence, so this
+/// is a drift indicator, not a quality score — see QUALITY_MIN_CONSISTENCY.
+fn token_consistency(a: &str, b: &str) -> f64 {
+    let ta: Vec<&str> = a.split_whitespace().collect();
+    let tb: Vec<&str> = b.split_whitespace().collect();
+    if ta.is_empty() && tb.is_empty() {
+        return 1.0;
+    }
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let n = ta.len().min(tb.len());
+    let mut i = 0;
+    while i < n && ta[i] == tb[i] {
+        i += 1;
+    }
+    i as f64 / n as f64
+}
+
+/// Mean canary consistency vs the baseline outputs; None when either side has no
+/// output (canary failure or baseline not captured) → quality unmeasured.
+fn canary_consistency(trial: &[String], base_outputs: &[String]) -> Option<f64> {
+    let n = trial.len().min(base_outputs.len());
+    if n == 0 {
+        return None;
+    }
+    let sum: f64 = (0..n)
+        .map(|i| token_consistency(&trial[i], &base_outputs[i]))
+        .sum();
+    Some(sum / n as f64)
+}
+
+/// Whether the combo changes a knob that alters numerical behavior vs the baseline —
+/// KV quantization (ctk/ctv) or the expert-offload boundary (ncmoe). Those two must
+/// pass the quality gate (design doc §3.4); other knobs only get the drift mark.
+fn touches_quality_sensitive(
+    combo: &[(String, String)],
+    base_params: &BTreeMap<String, String>,
+) -> bool {
+    ["ctk", "ctv", "ncmoe"].iter().any(|k| {
+        combo
+            .iter()
+            .any(|(ck, cv)| ck == k && base_params.get(*k).map(String::as_str) != Some(cv.as_str()))
+    })
+}
+
 // ───────────────────────── Trial server ─────────────────────────
 
 /// Full lifecycle of one candidate: spawn on a temporary port → probe → kill.
@@ -431,13 +537,15 @@ fn alloc_free_port(start: u16) -> Result<u16> {
     bail!("no free port found from {start}")
 }
 
-/// Result of one trial. pruned=true means it was cut during the quick-probe stage (only the quick suite ran).
-#[derive(Debug, Clone, Copy)]
+/// Result of one trial. pruned=true means it was cut during the quick-probe stage (only the quick suite ran, no canaries).
+#[derive(Debug, Clone)]
 struct TrialResult {
     suite: Suite,
     load_wall_secs: f64,
     peak_mib: u64,
     pruned: bool,
+    /// Canary outputs at temp 0 (P4); empty = no quality evidence (pruned or canary failure)
+    canary: Vec<String>,
 }
 
 /// One trial: spawn → (with a gate set, run the quick probes first and prune on
@@ -479,6 +587,14 @@ async fn run_trial(
     }
     .await;
 
+    // Canaries only when the suite succeeded and the trial wasn't pruned — a pruned
+    // candidate never reaches scoring, so its quality evidence would be wasted time.
+    // Must run before stop(): the server has to be alive.
+    let canary = match &res {
+        Ok((_, false)) => run_canaries(&http, &base).await,
+        _ => Vec::new(),
+    };
+
     stop.store(true, Ordering::Relaxed);
     trial.stop().await;
     let peak_mib = peak.load(Ordering::Relaxed);
@@ -489,6 +605,7 @@ async fn run_trial(
         load_wall_secs: t_load.elapsed().as_secs_f64(),
         peak_mib,
         pruned,
+        canary,
     })
 }
 
@@ -777,6 +894,9 @@ struct Search {
     /// current value in cmd → no control round is inserted
     ctrl_combo: Option<Vec<(String, String)>>,
     force_control_at: Option<usize>,
+    /// Baseline canary outputs (from the scoring-reference run, P4); empty =
+    /// quality unmeasured → the gate is inactive and consistency stays None
+    base_outputs: Vec<String>,
 }
 
 impl Search {
@@ -865,6 +985,7 @@ impl Search {
                 &apply_combo(&self.cmd_raw, &combo),
                 archive::Outcome::Fail,
                 None,
+                None,
                 self.gpu_total,
                 Some(&format!(
                     "pre-check: predicted peak {predicted} MiB within {VRAM_WALL_MARGIN_MIB} MiB of the wall; not spawned"
@@ -923,6 +1044,7 @@ impl Search {
                     &trial_cmd,
                     archive::Outcome::Pruned,
                     Some(&tr),
+                    None,
                     self.gpu_total,
                     Some(&format!(
                         "pruned: quick decode ratio {ratio:.2} < {PRUNE_RATIO}"
@@ -950,6 +1072,7 @@ impl Search {
                     &trial_cmd,
                     archive::Outcome::Fail,
                     Some(&tr),
+                    canary_consistency(&tr.canary, &self.base_outputs),
                     self.gpu_total,
                     Some(&format!(
                         "vram wall: peak {} MiB within {} MiB of {} MiB total",
@@ -979,6 +1102,7 @@ impl Search {
                     &trial_cmd,
                     archive::Outcome::Ok,
                     Some(&tr),
+                    canary_consistency(&tr.canary, &self.base_outputs),
                     self.gpu_total,
                     Some("control round (drift factor)"),
                 );
@@ -995,39 +1119,83 @@ impl Search {
                 let decode_tps = (tr.suite.decode * 10.0).round() / 10.0;
                 let prefill_tps = (tr.suite.prefill * 10.0).round() / 10.0;
                 let peak_mib = tr.peak_mib;
+                // P4 quality gate: canary consistency vs the baseline outputs. KV
+                // quantization / ncmoe-boundary changes alter numerical behavior —
+                // drift past the threshold makes the candidate ineligible for best
+                // (the measurement is still archived; it is just never applied).
+                let consistency = canary_consistency(&tr.canary, &self.base_outputs);
+                let drift_q = consistency.filter(|&q| q < tuner::QUALITY_MIN_CONSISTENCY);
+                let gated =
+                    drift_q.is_some() && touches_quality_sensitive(&combo, &self.base_params);
+                let quality_note = match (consistency, gated) {
+                    (Some(q), true) => format!("  quality={q:.2} DRIFT"),
+                    (Some(q), false) => format!("  quality={q:.2}"),
+                    (None, _) => String::new(),
+                };
                 println!(
-                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  peak VRAM={} MiB  {:.0}s",
+                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  peak VRAM={} MiB  {:.0}s{quality_note}",
                     tr.suite.decode / self.base.decode,
                     tr.suite.prefill / self.base.prefill,
                     peak_mib,
                     t0.elapsed().as_secs_f64(),
                 );
-                record_trial(
-                    &self.config_path,
-                    &self.model,
-                    &trial_cmd,
-                    archive::Outcome::Ok,
-                    Some(&tr),
-                    self.gpu_total,
-                    None,
-                );
-                let better = self
-                    .best
-                    .as_ref()
-                    .map(|(bs, _, _)| score > *bs)
-                    .unwrap_or(true);
-                if better {
-                    println!("       ↑ new best");
-                    self.best = Some((score, combo, tr));
+                if gated {
+                    let q = drift_q.unwrap_or(0.0);
+                    println!(
+                        "       ✗ quality drift {q:.2} < {} — ineligible for best (KV quantization / ncmoe boundary changed)",
+                        tuner::QUALITY_MIN_CONSISTENCY
+                    );
+                    record_trial(
+                        &self.config_path,
+                        &self.model,
+                        &trial_cmd,
+                        archive::Outcome::Fail,
+                        Some(&tr),
+                        consistency,
+                        self.gpu_total,
+                        Some(&format!(
+                            "quality drift: canary consistency {q:.2} < {} (KV quantization / ncmoe boundary changed)",
+                            tuner::QUALITY_MIN_CONSISTENCY
+                        )),
+                    );
+                    self.records.push(serde_json::json!({
+                        "i": i + 1, "params": params, "outcome": "quality_drift",
+                        "score": score, "consistency": q,
+                        "decode_tps": decode_tps,
+                        "prefill_tps": prefill_tps,
+                        "peak_mem_mb": peak_mib,
+                        "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                    }));
+                } else {
+                    record_trial(
+                        &self.config_path,
+                        &self.model,
+                        &trial_cmd,
+                        archive::Outcome::Ok,
+                        Some(&tr),
+                        consistency,
+                        self.gpu_total,
+                        None,
+                    );
+                    let better = self
+                        .best
+                        .as_ref()
+                        .map(|(bs, _, _)| score > *bs)
+                        .unwrap_or(true);
+                    if better {
+                        println!("       ↑ new best");
+                        self.best = Some((score, combo, tr));
+                    }
+                    self.records.push(serde_json::json!({
+                        "i": i + 1, "params": params, "outcome": "ok", "score": score,
+                        "raw_score": raw,
+                        "decode_tps": decode_tps,
+                        "prefill_tps": prefill_tps,
+                        "consistency": consistency,
+                        "peak_mem_mb": peak_mib,
+                        "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                    }));
                 }
-                self.records.push(serde_json::json!({
-                    "i": i + 1, "params": params, "outcome": "ok", "score": score,
-                    "raw_score": raw,
-                    "decode_tps": decode_tps,
-                    "prefill_tps": prefill_tps,
-                    "peak_mem_mb": peak_mib,
-                    "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-                }));
                 RoundRes {
                     consumed: true,
                     feasible: true,
@@ -1047,6 +1215,7 @@ impl Search {
                     &self.model,
                     &trial_cmd,
                     outcome,
+                    None,
                     None,
                     self.gpu_total,
                     Some(&first_line),
@@ -1352,14 +1521,16 @@ fn apply_combo(cmd_raw: &str, combo: &[(String, String)]) -> String {
 }
 
 /// One tuning round → archive event (append-only JSONL; the P1 measured-data layer).
-/// Pure recording: nothing reads it back yet. `tr` is None for rounds that never
-/// produced a TrialResult (start/probe failure).
+/// `tr` is None for rounds that never produced a TrialResult (start/probe failure);
+/// `quality` is the canary consistency vs the baseline outputs (P4), None when unmeasured.
+#[allow(clippy::too_many_arguments)] // one archive event = one (params, outcome, measurements) tuple
 fn record_trial(
     config_path: &str,
     model: &str,
     cmd: &str,
     outcome: archive::Outcome,
     tr: Option<&TrialResult>,
+    quality: Option<f64>,
     gpu_total: Option<u64>,
     note: Option<&str>,
 ) {
@@ -1369,6 +1540,7 @@ fn record_trial(
             load_secs: Some(t.load_wall_secs),
             decode_tps: Some(t.suite.decode),
             prefill_tps: Some(t.suite.prefill),
+            quality_consistency: quality,
         },
         None => archive::Measured::default(),
     };
@@ -1464,6 +1636,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         &cmd_raw,
         archive::Outcome::Ok,
         Some(&warm),
+        None,
         gpu_total,
         Some("warmup (discarded)"),
     );
@@ -1482,6 +1655,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         &cmd_raw,
         archive::Outcome::Ok,
         Some(&base),
+        None,
         gpu_total,
         Some("baseline (scoring reference)"),
     );
@@ -1507,6 +1681,9 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     let base_decode = base.suite.decode;
     let base_prefill = base.suite.prefill;
     let base_peak = base.peak_mib;
+    // P4: the baseline canary outputs are the quality-gate reference (empty when the
+    // baseline canaries failed → the gate stays inactive, consistency stays None)
+    let base_outputs = base.canary.clone();
     let ctrl_combo = baseline_combo(&knobs, &base_args);
     let mut search = Search {
         config_path: config_path.to_string(),
@@ -1532,6 +1709,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         } else {
             None
         },
+        base_outputs,
     };
 
     // 4a) Warm start: the archive's best past trial for this model, mapped onto the
@@ -1567,7 +1745,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     descent(&mut search, &knobs).await?;
 
     // 5) Summary: persist regardless of a winner (failure records help debugging)
-    let (n_ok, n_bad, n_pruned, n_wall, n_ctrl, n_skip) = {
+    let (n_ok, n_bad, n_pruned, n_wall, n_drift, n_ctrl, n_skip) = {
         let ok = search
             .records
             .iter()
@@ -1588,6 +1766,11 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             .iter()
             .filter(|r| r["outcome"] == "vram_wall")
             .count();
+        let drift = search
+            .records
+            .iter()
+            .filter(|r| r["outcome"] == "quality_drift")
+            .count();
         let ctrl = search
             .records
             .iter()
@@ -1598,7 +1781,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             .iter()
             .filter(|r| r["outcome"] == "skipped")
             .count();
-        (ok, bad, pr, wall, ctrl, skip)
+        (ok, bad, pr, wall, drift, ctrl, skip)
     };
     let run = serde_json::json!({
         "at": now_unix(),
@@ -1618,6 +1801,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             "decode_tps": (tr.suite.decode * 10.0).round() / 10.0,
             "prefill_tps": (tr.suite.prefill * 10.0).round() / 10.0,
             "peak_mem_mb": tr.peak_mib,
+            "consistency": canary_consistency(&tr.canary, &search.base_outputs),
         })),
     });
     if let Err(e) = tuner::save_tune_run(config_path, &args.model, run) {
@@ -1630,7 +1814,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         base_decode, base_prefill
     );
     println!(
-        "results   : {n_ok} valid / {n_bad} failed / {n_pruned} pruned / {n_wall} vram-wall / {n_ctrl} control / {n_skip} skipped (history saved to relama-tuner.json)"
+        "results   : {n_ok} valid / {n_bad} failed / {n_pruned} pruned / {n_wall} vram-wall / {n_drift} quality-drift / {n_ctrl} control / {n_skip} skipped (history saved to relama-tuner.json)"
     );
     if let Some(d) = search.drift {
         println!(
@@ -1988,6 +2172,7 @@ mod tests {
             round: 0,
             ctrl_combo: None,
             force_control_at: None,
+            base_outputs: Vec::new(),
         }
     }
 
@@ -2107,5 +2292,56 @@ mod tests {
             ("ub".to_string(), "1024".to_string()),
         ];
         assert_eq!(apply_combo(cmd, &base_combo), cmd);
+    }
+
+    #[test]
+    fn token_consistency_prefix_ratio() {
+        assert!((token_consistency("1 2 3 4 5", "1 2 3 4 5") - 1.0).abs() < 1e-9);
+        // 3 of 5 tokens share the prefix
+        assert!((token_consistency("1 2 3 4 5", "1 2 3 x y") - 0.6).abs() < 1e-9);
+        // diverge at the first token
+        assert!((token_consistency("a b", "x y") - 0.0).abs() < 1e-9);
+        // denominator is the shorter side: extra tokens don't lower the ratio
+        assert!((token_consistency("1 2 3 4 5 6 7 8", "1 2 3 4") - 1.0).abs() < 1e-9);
+        // empty handling: both empty → 1.0, one empty → 0.0
+        assert!((token_consistency("", "") - 1.0).abs() < 1e-9);
+        assert!((token_consistency("1 2", "") - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn canary_consistency_mean_and_none() {
+        let base: Vec<String> = vec!["1 2 3 4".into(), "a b c d".into(), "x y".into()];
+        // trial matches canaries 1 and 3, diverges on 2 → (1 + 0 + 1)/3
+        let trial: Vec<String> = vec!["1 2 3 4".into(), "z z".into(), "x y".into()];
+        assert!((canary_consistency(&trial, &base).unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        // no trial outputs (canary failure) or no baseline → unmeasured
+        assert!(canary_consistency(&[], &base).is_none());
+        assert!(canary_consistency(&trial, &[]).is_none());
+    }
+
+    #[test]
+    fn touches_quality_sensitive_only_gated_knobs() {
+        let cmd = "llama-server -m /x.gguf -ncmoe 14";
+        let base_params = archive::param_map(cmd);
+        // ctk changed → gated
+        assert!(touches_quality_sensitive(
+            &[("ctk".to_string(), "q8_0".to_string())],
+            &base_params
+        ));
+        // ncmoe set to the same value as the baseline → not a change
+        assert!(!touches_quality_sensitive(
+            &[("ncmoe".to_string(), "14".to_string())],
+            &base_params
+        ));
+        // ncmoe changed → gated
+        assert!(touches_quality_sensitive(
+            &[("ncmoe".to_string(), "8".to_string())],
+            &base_params
+        ));
+        // a knob outside the gated set → not gated, even when changed
+        assert!(!touches_quality_sensitive(
+            &[("ub".to_string(), "512".to_string())],
+            &base_params
+        ));
     }
 }

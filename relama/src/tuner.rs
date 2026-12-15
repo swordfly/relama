@@ -541,6 +541,10 @@ pub struct Suggestion {
     pub reason: String,
     /// critical = affects whether it starts / VRAM blowup; advice = performance suggestion; info = note
     pub impact: &'static str,
+    /// Quality-gate status (P4), set only on KV-quantization suggestions:
+    /// "verified" / "drift" / "unverified" from archive canary evidence; None elsewhere
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -576,6 +580,24 @@ pub struct Estimate {
 /// Public: the calibration layer's peak prediction falls back to it when no calibrated
 /// overhead exists yet (cold start).
 pub const COMPUTE_MIB: u64 = 640;
+
+/// Quality-gate threshold (P4): canary token consistency below this = quality drift.
+/// Starting value — to be calibrated from real tuning runs. Greedy decoding amplifies
+/// tiny numerical differences into early divergence, so consistency is a drift
+/// indicator, not a quality score. Used by the tuner's gate (tune) and by the suggest
+/// engine's KV-quantization quality status (below).
+pub const QUALITY_MIN_CONSISTENCY: f64 = 0.85;
+
+/// Quality-gate status for a KV-quantization suggestion (P4), from the archive's best
+/// measured canary consistency on quantized-KV runs: at/above the threshold →
+/// "verified"; measured but below → "drift"; nothing measured yet → "unverified".
+pub fn quality_status(kv_quality: Option<f64>) -> &'static str {
+    match kv_quality {
+        None => "unverified",
+        Some(q) if q >= QUALITY_MIN_CONSISTENCY => "verified",
+        Some(_) => "drift",
+    }
+}
 
 /// Flag alias table: any alias appearing in cmd counts as that parameter
 pub const FLAG_ALIASES: &[(&str, &[&str])] = &[
@@ -837,6 +859,7 @@ pub fn recommend_with(
                                         gib(expert_layer)
                                     ),
                                     impact: "critical",
+                                    quality: None,
                                 });
                             }
                         }
@@ -872,6 +895,7 @@ pub fn recommend_with(
                                 gib(weights_gpu as u64), avail
                             ),
                             impact: "critical",
+                            quality: None,
                         });
                         }
                     } else {
@@ -897,6 +921,7 @@ pub fn recommend_with(
                                 gib(weights_gpu as u64), info.block_count
                             ),
                             impact: "critical",
+                            quality: None,
                         });
                         }
                     }
@@ -927,6 +952,7 @@ pub fn recommend_with(
                     kv_per_token / 1024.0
                 ),
                 impact: "critical",
+                quality: None,
             });
         }
     } else if let Some(_vram) = hw.vram_total_mb {
@@ -955,6 +981,7 @@ pub fn recommend_with(
                     reason: "no context size set; recommending a value from the remaining VRAM"
                         .into(),
                     impact: "advice",
+                    quality: None,
                 });
             }
         }
@@ -974,19 +1001,26 @@ pub fn recommend_with(
             changed: true,
             reason: "flash attention significantly cuts long-context VRAM use and speeds up decoding (needs GPU support)".into(),
             impact: "advice",
+            quality: None,
         });
     }
 
     // ── KV cache quantization: suggest q8_0 at f16 (tiny quality loss, half the KV) ──
+    // P4: the suggestion carries the quality-gate status from archive evidence
+    // (verified / drift / unverified) — KV quantization changes numerical behavior.
     if kv_kind == "f16" && info.context_length >= 32768 {
+        let quality = quality_status(calib.kv_quality);
         for f in ["ctk", "ctv"] {
             suggestions.push(Suggestion {
                 flag: f.into(),
                 current: find_flag_value(tokens, f),
                 recommended: "q8_0".into(),
                 changed: true,
-                reason: "q8_0 KV cache halves VRAM/RAM use with negligible quality loss on long contexts".into(),
+                reason: format!(
+                    "q8_0 KV cache halves VRAM/RAM use with negligible quality loss on long contexts (quality gate: {quality})"
+                ),
                 impact: "advice",
+                quality: Some(quality),
             });
         }
     }
@@ -1006,6 +1040,7 @@ pub fn recommend_with(
                     hw.phys_cores
                 ),
                 impact: "advice",
+                quality: None,
             });
         }
     }
@@ -1028,6 +1063,7 @@ pub fn recommend_with(
                 gib(expert_layer)
             ),
             impact: "info",
+            quality: None,
         });
     }
 
@@ -1057,6 +1093,7 @@ pub fn recommend_with(
                     hw.ram_free_mb, need
                 ),
                 impact: "info",
+                quality: None,
             });
         }
     }
@@ -1133,6 +1170,7 @@ fn headroom_tradeoffs(
                      {cur_ncmoe} -> {target} frees ~{freed} MiB (headroom -> ~{combined} MiB); {cost}",
                 ),
                 impact: "info",
+                quality: None,
             });
         }
     } else {
@@ -1148,6 +1186,7 @@ fn headroom_tradeoffs(
                 kv_per_token / 1024.0
             ),
             impact: "info",
+            quality: None,
         });
     }
     out
@@ -2230,5 +2269,71 @@ mod tests {
         assert_eq!(info2.quant_name, "IQ4_XS");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_status_maps_archive_evidence() {
+        // None = no measured evidence → unverified
+        assert_eq!(quality_status(None), "unverified");
+        // ≥ threshold → verified (boundary inclusive)
+        assert_eq!(quality_status(Some(QUALITY_MIN_CONSISTENCY)), "verified");
+        assert_eq!(quality_status(Some(0.94)), "verified");
+        // below threshold → drift
+        assert_eq!(quality_status(Some(0.55)), "drift");
+    }
+
+    /// P4 acceptance: KV-quantization suggestions carry the quality-gate status derived
+    /// from the archive; non-KV suggestions leave the field None (JSON unchanged).
+    #[test]
+    fn kv_suggestions_carry_quality_status() {
+        let info = fake_info(8 * 1024 * 1024 * 1024, 500 * 1024 * 1024, 131072);
+        let hw = hw16g();
+        let tokens = tokenize_cmd("llama-server -m /m/x.gguf -ngl all -c 131072");
+
+        // archive evidence: a quantized-KV run measured at consistency 0.94 → verified
+        let (dir, cfgp) = tmp_cfg("kvq-sug");
+        crate::archive::record(
+            &cfgp,
+            crate::archive::EventKind::Trial,
+            "t",
+            "llama-server -m /m/x.gguf -ctk q8_0 -ctv q8_0",
+            crate::archive::Outcome::Ok,
+            crate::archive::Measured {
+                quality_consistency: Some(0.94),
+                ..Default::default()
+            },
+            crate::archive::Env::default(),
+            None,
+        );
+        let calib = crate::calibration::calibrate(&cfgp, "t", "/m/x.gguf", &info, &hw);
+        let (sug, _) = recommend_with("t", &info, &hw, &tokens, &[], &calib).expect("suggestions");
+        let ctk = sug
+            .iter()
+            .find(|s| s.flag == "ctk")
+            .expect("expected a ctk suggestion for f16 KV at long ctx");
+        assert_eq!(ctk.quality, Some("verified"));
+        assert!(
+            ctk.reason.contains("(quality gate: verified)"),
+            "{}",
+            ctk.reason
+        );
+        // the gate status only rides KV-quantization suggestions
+        assert!(
+            sug.iter()
+                .filter(|s| s.quality.is_some())
+                .all(|s| s.flag == "ctk" || s.flag == "ctv"),
+            "only ctk/ctv may carry a quality status"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // no archive → no evidence → unverified, but the suggestion still appears
+        let (_, cold) = tmp_cfg("kvq-cold");
+        let calib = crate::calibration::calibrate(&cold, "t", "/m/x.gguf", &info, &hw);
+        let (sug, _) = recommend_with("t", &info, &hw, &tokens, &[], &calib).expect("suggestions");
+        let ctk = sug
+            .iter()
+            .find(|s| s.flag == "ctk")
+            .expect("expected a ctk suggestion");
+        assert_eq!(ctk.quality, Some("unverified"));
     }
 }

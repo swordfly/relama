@@ -61,6 +61,10 @@ pub struct Measured {
     pub decode_tps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_tps: Option<f64>,
+    /// Canary token consistency vs the baseline outputs (0..1; P4 quality layer).
+    /// None = not measured (pruned trials, canary failure, or pre-P4 events)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_consistency: Option<f64>,
 }
 
 /// Machine context the numbers were measured under (calibration needs it: the same
@@ -326,6 +330,51 @@ mod tests {
             .unwrap();
         let _ = writeln!(f, "{{not json");
         assert_eq!(load_events(&cfgp).len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_consistency_roundtrip_and_backward_compat() {
+        let (dir, cfgp) = tmp_cfg("quality");
+        record(
+            &cfgp,
+            EventKind::Trial,
+            "q4",
+            "llama-server -m /m/x.gguf -c 32768 -ctk q8_0 -ctv q8_0",
+            Outcome::Ok,
+            Measured {
+                decode_tps: Some(96.0),
+                quality_consistency: Some(0.94),
+                ..Default::default()
+            },
+            Env::default(),
+            None,
+        );
+        // pre-P4 event: the field is absent from the line → serde default → None
+        record(
+            &cfgp,
+            EventKind::Load,
+            "q4",
+            "llama-server -m /m/x.gguf -c 32768",
+            Outcome::Ok,
+            Measured {
+                decode_tps: Some(90.0),
+                ..Default::default()
+            },
+            Env::default(),
+            None,
+        );
+
+        let evs = load_events(&cfgp);
+        assert_eq!(evs.len(), 2);
+        let trial = evs.iter().find(|e| e.kind == EventKind::Trial).unwrap();
+        assert_eq!(trial.measured.quality_consistency, Some(0.94));
+        let load = evs.iter().find(|e| e.kind == EventKind::Load).unwrap();
+        assert_eq!(load.measured.quality_consistency, None);
+        // serialization skips None so old consumers see unchanged JSON for legacy events
+        let json = serde_json::to_string(&load.measured).unwrap();
+        assert!(!json.contains("quality_consistency"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

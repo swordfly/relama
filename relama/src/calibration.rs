@@ -59,6 +59,10 @@ pub struct Calibration {
     pub redline: bool,
     /// Archive frontier: ncmoe value → highest measured decode tps (trade-off cost source)
     pub frontier: BTreeMap<u64, f64>,
+    /// Best canary quality-consistency (0..1) among this model's runs with quantized KV
+    /// (ctk/ctv ≠ f16) on this GPU, across ANY outcome — quality-drifted Fail events carry
+    /// valid evidence too. None = no measured evidence → KV suggestions read "unverified" (P4)
+    pub kv_quality: Option<f64>,
     /// Proof list for [`Calibration::ran`]: (ctx, ncmoe, ngl_pressure, at) of Ok events
     ran_events: Vec<(u64, u64, u64, u64)>,
 }
@@ -99,6 +103,22 @@ pub fn calibrate(
                 && same_gpu(e)
         })
         .collect();
+
+    // kv_quality (P4): evidence for KV-quantization suggestions, from ANY outcome — a
+    // quality-drifted Fail still carries a valid canary consistency. Quantized KV = ctk/ctv
+    // present and not f16. Computed before the cold-start early return on purpose.
+    let quantized = |v: Option<&String>| matches!(v.map(String::as_str), Some(s) if !s.is_empty() && s != "f16");
+    calib.kv_quality = events
+        .iter()
+        .filter(|e| {
+            e.model == model_id
+                && e.model_path == model_path
+                && same_gpu(e)
+                && (quantized(e.params.get("ctk")) || quantized(e.params.get("ctv")))
+        })
+        .filter_map(|e| e.measured.quality_consistency)
+        .reduce(f64::max);
+
     if mine.is_empty() {
         return calib;
     }
@@ -443,6 +463,78 @@ mod tests {
         // heavier demand → no proof
         assert!(calib.ran(131073, 14, u64::MAX).is_none());
         assert!(calib.ran(131072, 15, u64::MAX).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// kv_quality (P4): best canary consistency among quantized-KV runs of this model,
+    /// across ANY outcome; f16 runs and unmeasured events don't count.
+    #[test]
+    fn kv_quality_from_quantized_events_any_outcome() {
+        let (dir, cfgp) = tmp_cfg("kvq");
+        // quantized-KV trial, Ok, consistency 0.94
+        archive::record(
+            &cfgp,
+            EventKind::Trial,
+            "m",
+            "llama-server -m /m/x.gguf -c 4096 -ctk q8_0 -ctv q8_0",
+            Outcome::Ok,
+            Measured {
+                quality_consistency: Some(0.94),
+                ..Default::default()
+            },
+            Env::default(),
+            None,
+        );
+        // quality-drift Fail still carries evidence → counts
+        archive::record(
+            &cfgp,
+            EventKind::Trial,
+            "m",
+            "llama-server -m /m/x.gguf -c 4096 -ctk q4_0",
+            Outcome::Fail,
+            Measured {
+                quality_consistency: Some(0.55),
+                ..Default::default()
+            },
+            Env::default(),
+            Some("quality drift"),
+        );
+        // f16 KV run with a consistency reading → not quantized, must not count
+        archive::record(
+            &cfgp,
+            EventKind::Trial,
+            "m",
+            "llama-server -m /m/x.gguf -c 4096",
+            Outcome::Ok,
+            Measured {
+                quality_consistency: Some(0.99),
+                ..Default::default()
+            },
+            Env::default(),
+            None,
+        );
+        // quantized but unmeasured (canary failure / pre-P4) → contributes nothing
+        archive::record(
+            &cfgp,
+            EventKind::Trial,
+            "m",
+            "llama-server -m /m/x.gguf -c 4096 -ctv q8_0",
+            Outcome::Pruned,
+            Measured::default(),
+            Env::default(),
+            None,
+        );
+        let calib = calibrate(&cfgp, "m", "/m/x.gguf", &info(), &hw(16384));
+        assert_eq!(calib.kv_quality, Some(0.94));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No archive at all → kv_quality stays None (cold start: KV advice reads "unverified").
+    #[test]
+    fn kv_quality_none_on_cold_start() {
+        let (dir, cfgp) = tmp_cfg("kvq-cold");
+        let calib = calibrate(&cfgp, "m", "/m/x.gguf", &info(), &hw(16384));
+        assert!(calib.kv_quality.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
