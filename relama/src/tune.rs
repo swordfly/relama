@@ -10,9 +10,13 @@
 //! relama.yaml (takes effect via hot reload).
 //!
 //! Scoring basis (comparable across tools):
-//!   score = 0.6 × decode speed/baseline + 0.4 × prefill speed/baseline, baseline = 1.0
+//!   score = Σ weight × ratio vs baseline (baseline = 1.0); weights per Profile::weights
 //!   decode = mean decode speed of the scored probes (short-512/short-1024/long-32k)
 //!   prefill = prefill speed of the long-32k probe
+//!   ttft = wall time of the anchor probe minus the server-side generation time
+//!          (queue + prefill + overhead), anchored on the same row as prefill:
+//!   long-32k in full mode, short-512 in quick mode. Only the interactive profile
+//!   weights it (§3.4 of the redesign: interactive score = TTFT + decode).
 //!
 //! Search algorithm (P3): structure-aware search, not random draws.
 //! ① Warm start — when the archive holds this model's past trials, the best one
@@ -86,7 +90,7 @@ pub struct TuneArgs {
 /// historical 0.6/0.4 default, so existing runs keep their behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// Chat / coding agent: response latency dominates → decode-heavy
+    /// Chat / coding agent: response latency dominates → first-token latency + decode
     Interactive,
     /// Batch / offline work: prompt processing dominates
     Bulk,
@@ -95,12 +99,16 @@ pub enum Profile {
 }
 
 impl Profile {
-    /// (decode weight, prefill weight); always sums to 1.0
-    pub fn weights(self) -> (f64, f64) {
+    /// (ttft weight, decode weight, prefill weight); always sums to 1.0.
+    /// Interactive trades the old 0.8/0.2 decode/prefill split for TTFT + decode:
+    /// prompt-processing latency is already inside the measured TTFT, so a separate
+    /// prefill term would double-count it (§3.4 of the redesign). 0.5/0.5 is an
+    /// initial value pending calibration, like the P5 profile weights were.
+    pub fn weights(self) -> (f64, f64, f64) {
         match self {
-            Profile::Interactive => (0.8, 0.2),
-            Profile::Bulk => (0.2, 0.8),
-            Profile::Balanced => (0.6, 0.4),
+            Profile::Interactive => (0.5, 0.5, 0.0),
+            Profile::Bulk => (0.0, 0.2, 0.8),
+            Profile::Balanced => (0.0, 0.6, 0.4),
         }
     }
 
@@ -253,6 +261,9 @@ fn probe_cases() -> Vec<(String, Vec<Msg>, u32, bool)> {
 struct ProbeRow {
     decode: Option<f64>,
     prefill: Option<f64>,
+    /// First-token latency estimate: request wall time minus the server-side
+    /// generation time (queue + prefill + overhead). None when no tokens were generated.
+    ttft: Option<f64>,
 }
 
 /// Aggregated result of one probe round
@@ -260,6 +271,9 @@ struct ProbeRow {
 struct Suite {
     decode: f64,
     prefill: f64,
+    /// First-token latency on the anchor row (long-32k, short-512 in quick mode);
+    /// 0.0 = unavailable (treated as a neutral 1.0 ratio when scoring)
+    ttft: f64,
 }
 
 impl Suite {
@@ -270,8 +284,15 @@ impl Suite {
         } else {
             1.0
         };
-        let (wd, wp) = profile.weights();
-        wd * dr + wp * pr
+        // TTFT ratio is inverted — lower latency scores higher — and neutral
+        // (1.0) when either side was not measured
+        let tr = if self.ttft > 0.0 && base.ttft > 0.0 {
+            base.ttft / self.ttft
+        } else {
+            1.0
+        };
+        let (wt, wd, wp) = profile.weights();
+        wt * tr + wd * dr + wp * pr
     }
 }
 
@@ -324,6 +345,7 @@ async fn probe(
         "min_p": 0.0,
         "stream": false,
     });
+    let t0 = std::time::Instant::now();
     let resp = http
         .post(format!("{base}/v1/chat/completions"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -336,6 +358,8 @@ async fn probe(
         .context("generation request returned non-2xx")?;
     // Drain the response body so the connection is released (speed comes only from /metrics deltas; content is not parsed)
     let _ = resp.text().await;
+    // Wall time covers queue + prefill + generation + HTTP overhead (the /metrics fetches above/below are outside it)
+    let wall = t0.elapsed().as_secs_f64();
     let after = get_metrics(http, base).await.unwrap_or_default();
 
     let delta =
@@ -351,6 +375,12 @@ async fn probe(
             None
         },
         prefill: if pt_s > 0.0 { Some(ptok / pt_s) } else { None },
+        // TTFT estimate = wall − generation time: what remained before the first token
+        ttft: if pred_s > 0.0 {
+            Some((wall - pred_s).max(0.0))
+        } else {
+            None
+        },
     })
 }
 
@@ -366,6 +396,7 @@ async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool)
     let mut rows: Vec<(String, ProbeRow)> = Vec::new();
     let mut scored_decode: Vec<f64> = Vec::new();
     let mut long_prefill: Option<f64> = None;
+    let mut long_ttft: Option<f64> = None;
     let rounds = if quick { 1 } else { reps.max(1) };
     for _ in 0..rounds {
         for (name, msgs, max_tokens, scored) in &cases {
@@ -383,6 +414,7 @@ async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool)
                 }
                 if *name == "long-32k" {
                     long_prefill = row.prefill;
+                    long_ttft = row.ttft;
                 }
                 rows.push((name.clone(), row));
             }
@@ -391,17 +423,23 @@ async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool)
     if scored_decode.is_empty() {
         bail!("all probes failed (no valid decode)");
     }
-    // Aggregate: decode = mean of the scored rows; prefill = long-32k's prefill (quick mode approximates it with short-512)
+    // Aggregate: decode = mean of the scored rows; prefill and ttft come from the anchor
+    // row — long-32k (quick mode approximates it with short-512)
     let decode = scored_decode.iter().sum::<f64>() / scored_decode.len() as f64;
-    let prefill = if quick {
-        rows.iter()
-            .find(|(n, _)| n == "short-512")
-            .and_then(|(_, r)| r.prefill)
-            .unwrap_or(0.0)
+    let (prefill, ttft) = if quick {
+        let r = rows.iter().find(|(n, _)| n == "short-512").map(|(_, r)| r);
+        (
+            r.and_then(|r| r.prefill).unwrap_or(0.0),
+            r.and_then(|r| r.ttft).unwrap_or(0.0),
+        )
     } else {
-        long_prefill.unwrap_or(0.0)
+        (long_prefill.unwrap_or(0.0), long_ttft.unwrap_or(0.0))
     };
-    Ok(Suite { decode, prefill })
+    Ok(Suite {
+        decode,
+        prefill,
+        ttft,
+    })
 }
 
 // ───────────────────────── Canary probes (P4 quality layer) ─────────────────────────
@@ -1239,6 +1277,7 @@ impl Search {
                 // Grab display values first; best moves tr later
                 let decode_tps = (tr.suite.decode * 10.0).round() / 10.0;
                 let prefill_tps = (tr.suite.prefill * 10.0).round() / 10.0;
+                let ttft_secs = (tr.suite.ttft * 10.0).round() / 10.0;
                 let peak_mib = tr.peak_mib;
                 // P4 quality gate: canary consistency vs the baseline outputs. KV
                 // quantization / ncmoe-boundary changes alter numerical behavior —
@@ -1254,7 +1293,7 @@ impl Search {
                     (None, _) => String::new(),
                 };
                 println!(
-                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  peak VRAM={} MiB  {:.0}s{quality_note}",
+                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  ttft={ttft_secs}s  peak VRAM={} MiB  {:.0}s{quality_note}",
                     tr.suite.decode / self.base.decode,
                     tr.suite.prefill / self.base.prefill,
                     peak_mib,
@@ -1284,6 +1323,7 @@ impl Search {
                         "score": score, "consistency": q,
                         "decode_tps": decode_tps,
                         "prefill_tps": prefill_tps,
+                        "ttft_secs": ttft_secs,
                         "peak_mem_mb": peak_mib,
                         "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
                     }));
@@ -1312,6 +1352,7 @@ impl Search {
                         "raw_score": raw,
                         "decode_tps": decode_tps,
                         "prefill_tps": prefill_tps,
+                        "ttft_secs": ttft_secs,
                         "consistency": consistency,
                         "peak_mem_mb": peak_mib,
                         "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
@@ -1743,9 +1784,9 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "[relama tune] trials : {} (reps={}, health-check timeout {}s)",
         args.trials, args.reps, health_timeout
     );
-    let (wd, wp) = profile.weights();
+    let (wt, wd, wp) = profile.weights();
     println!(
-        "[relama tune] scoring: profile {} — {wd:.1} x decode ratio + {wp:.1} x prefill ratio (vs baseline; failed candidates score {BAD_SCORE})\n",
+        "[relama tune] scoring: profile {} — {wt:.1} x ttft ratio + {wd:.1} x decode ratio + {wp:.1} x prefill ratio (vs baseline; failed candidates score {BAD_SCORE})\n",
         profile.label()
     );
 
@@ -1794,8 +1835,8 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         Some("baseline (scoring reference)"),
     );
     println!(
-        "done ({:.0}s) decode={:.1} t/s  prefill={:.0} t/s  peak VRAM={} MiB\n",
-        base.load_wall_secs, base.suite.decode, base.suite.prefill, base.peak_mib
+        "done ({:.0}s) decode={:.1} t/s  prefill={:.0} t/s  ttft={:.1}s  peak VRAM={} MiB\n",
+        base.load_wall_secs, base.suite.decode, base.suite.prefill, base.suite.ttft, base.peak_mib
     );
 
     if let Some(t) = gpu_total {
@@ -1926,6 +1967,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "base_cmd": cmd_raw,
         "base_decode_tps": (base_decode * 10.0).round() / 10.0,
         "base_prefill_tps": (base_prefill * 10.0).round() / 10.0,
+        "base_ttft_secs": (base.suite.ttft * 10.0).round() / 10.0,
         "base_peak_mem_mb": base_peak,
         "base_warmup": serde_json::json!({"decode_tps": (warm.suite.decode * 10.0).round() / 10.0, "prefill_tps": (warm.suite.prefill * 10.0).round() / 10.0, "peak_mem_mb": warm.peak_mib}),
         "gpu_total_mem_mb": gpu_total,
@@ -1936,6 +1978,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             "score": s, "params": c,
             "decode_tps": (tr.suite.decode * 10.0).round() / 10.0,
             "prefill_tps": (tr.suite.prefill * 10.0).round() / 10.0,
+            "ttft_secs": (tr.suite.ttft * 10.0).round() / 10.0,
             "peak_mem_mb": tr.peak_mib,
             "consistency": canary_consistency(&tr.canary, &search.base_outputs),
         })),
@@ -1946,8 +1989,8 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
 
     println!("\n════════ tuning complete ════════");
     println!(
-        "baseline  : decode {:.1} t/s, prefill {:.0} t/s",
-        base_decode, base_prefill
+        "baseline  : decode {:.1} t/s, prefill {:.0} t/s, ttft {:.1}s",
+        base_decode, base_prefill, base.suite.ttft
     );
     println!(
         "results   : {n_ok} valid / {n_bad} failed / {n_pruned} pruned / {n_wall} vram-wall / {n_drift} quality-drift / {n_ctrl} control / {n_skip} skipped (history saved to relama-tuner.json)"
@@ -1960,13 +2003,21 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     let Some((best_score, best_combo, best_tr)) = search.best else {
         bail!("no round produced a valid result; check the model and parameters (failure reasons in the output above and relama-tuner.json)");
     };
+    // Neutral 1.00x when either side's TTFT was not measured (same semantics as scoring)
+    let best_ttft_ratio = if best_tr.suite.ttft > 0.0 && base.suite.ttft > 0.0 {
+        base.suite.ttft / best_tr.suite.ttft
+    } else {
+        1.0
+    };
     println!(
-        "best      : score={best_score:.3}  {}  decode {:.1} t/s ({:.2}x)  prefill {:.0} t/s ({:.2}x)  peak VRAM={} MiB",
+        "best      : score={best_score:.3}  {}  decode {:.1} t/s ({:.2}x)  prefill {:.0} t/s ({:.2}x)  ttft {:.1}s ({:.2}x)  peak VRAM={} MiB",
         best_combo.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(" "),
         best_tr.suite.decode,
         best_tr.suite.decode / base_decode,
         best_tr.suite.prefill,
         best_tr.suite.prefill / base_prefill,
+        best_tr.suite.ttft,
+        best_ttft_ratio,
         best_tr.peak_mib,
     );
 
@@ -2081,17 +2132,56 @@ mod tests {
         let base = Suite {
             decode: 50.0,
             prefill: 2000.0,
+            ttft: 40.0,
         };
         let s = Suite {
             decode: 100.0,
             prefill: 1000.0,
+            ttft: 20.0,
         };
-        // balanced (historical default): 0.6 × (100/50) + 0.4 × (1000/2000) = 1.4
+        // balanced (historical default, no ttft weight): 0.6 × (100/50) + 0.4 × (1000/2000) = 1.4
         assert!((s.score(&base, Profile::Balanced) - 1.4).abs() < 1e-9);
-        // Same suite, same base — the profile changes the score (P5 acceptance):
-        // interactive 0.8/0.2 → 0.8×2 + 0.2×0.5 = 1.7; bulk 0.2/0.8 → 0.2×2 + 0.8×0.5 = 0.8
-        assert!((s.score(&base, Profile::Interactive) - 1.7).abs() < 1e-9);
+        // bulk has no ttft weight either: 0.2×2 + 0.8×0.5 = 0.8
         assert!((s.score(&base, Profile::Bulk) - 0.8).abs() < 1e-9);
+        // Same suite, same base — the profile changes the score (P5 acceptance):
+        // interactive 0.5 ttft / 0.5 decode → ttft ratio inverted (40s vs 20s = 2.0)
+        // → 0.5×2 + 0.5×2 = 2.0
+        assert!((s.score(&base, Profile::Interactive) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ttft_score_is_neutral_when_unavailable() {
+        let base = Suite {
+            decode: 50.0,
+            prefill: 2000.0,
+            ttft: 0.0,
+        };
+        let s = Suite {
+            decode: 100.0,
+            prefill: 1000.0,
+            ttft: 0.0,
+        };
+        // both sides unmeasured → neutral 1.0: 0.5×1 + 0.5×2 = 1.5
+        assert!((s.score(&base, Profile::Interactive) - 1.5).abs() < 1e-9);
+        // one-sided unavailability is neutral too
+        let base2 = Suite {
+            decode: 50.0,
+            prefill: 2000.0,
+            ttft: 40.0,
+        };
+        let s2 = Suite {
+            decode: 100.0,
+            prefill: 1000.0,
+            ttft: 0.0,
+        };
+        assert!((s2.score(&base2, Profile::Interactive) - 1.5).abs() < 1e-9);
+        // with both measured, lower TTFT scores higher: 0.5×(40/10) + 0.5×2 = 3.0
+        let s3 = Suite {
+            decode: 100.0,
+            prefill: 1000.0,
+            ttft: 10.0,
+        };
+        assert!((s3.score(&base2, Profile::Interactive) - 3.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2332,6 +2422,7 @@ mod tests {
             base: Suite {
                 decode: 90.0,
                 prefill: 1000.0,
+                ttft: 100.0,
             },
             profile: Profile::Balanced,
             gpu_total: Some(gpu_total),
