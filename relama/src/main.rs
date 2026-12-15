@@ -90,6 +90,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         apply,
         port_start,
         force,
+        profile,
     }) = cli.command
     {
         return tune::run_tune(
@@ -102,6 +103,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                 apply,
                 port_start,
                 force,
+                profile,
             },
         )
         .await;
@@ -387,6 +389,11 @@ enum Command {
         /// Skip the "a Relama model is running" conflict check (OOM risk)
         #[arg(long)]
         force: bool,
+
+        /// Workload profile for scoring: interactive | bulk | balanced
+        /// (default: the model's yaml `profile`, else balanced)
+        #[arg(long, value_name = "PROFILE")]
+        profile: Option<String>,
     },
 }
 
@@ -514,6 +521,8 @@ mod tests {
             "--port-start",
             "19000",
             "--force",
+            "--profile",
+            "interactive",
         ]);
         match c.command {
             Some(Command::Tune {
@@ -524,12 +533,14 @@ mod tests {
                 apply,
                 port_start,
                 force,
+                profile,
             }) => {
                 assert_eq!(model, "qwen3");
                 assert_eq!((trials, reps), (5, 1));
                 assert_eq!(knobs, vec!["ncmoe=4,8".to_string()]);
                 assert!(apply && force);
                 assert_eq!(port_start, 19000);
+                assert_eq!(profile.as_deref(), Some("interactive"));
             }
             _ => panic!("expected the Tune subcommand"),
         }
@@ -543,11 +554,13 @@ mod tests {
                 apply,
                 port_start,
                 force,
+                profile,
                 ..
             }) => {
                 assert_eq!((trials, reps), (12, 2));
                 assert!(knobs.is_empty() && !apply && !force);
                 assert_eq!(port_start, 18081);
+                assert!(profile.is_none());
             }
             _ => panic!("expected the Tune subcommand"),
         }

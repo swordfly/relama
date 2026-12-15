@@ -76,10 +76,54 @@ pub struct TuneArgs {
     pub apply: bool,
     pub port_start: u16,
     pub force: bool,
+    /// --profile: workload profile for scoring; overrides the yaml model profile
+    pub profile: Option<String>,
 }
 
-const W_DECODE: f64 = 0.6;
-const W_PREFILL: f64 = 0.4;
+/// Workload profile (P5): which half of the score curve matters for this model's
+/// traffic. Weights are initial values — revisit once observed runs say which mix
+/// matches the pain (same posture as QUALITY_MIN_CONSISTENCY). Balanced keeps the
+/// historical 0.6/0.4 default, so existing runs keep their behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Chat / coding agent: response latency dominates → decode-heavy
+    Interactive,
+    /// Batch / offline work: prompt processing dominates
+    Bulk,
+    /// General mix (default)
+    Balanced,
+}
+
+impl Profile {
+    /// (decode weight, prefill weight); always sums to 1.0
+    pub fn weights(self) -> (f64, f64) {
+        match self {
+            Profile::Interactive => (0.8, 0.2),
+            Profile::Bulk => (0.2, 0.8),
+            Profile::Balanced => (0.6, 0.4),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Profile::Interactive => "interactive",
+            Profile::Bulk => "bulk",
+            Profile::Balanced => "balanced",
+        }
+    }
+
+    /// Case-insensitive parse; unknown values are a hard error listing the valid ones
+    /// (a silent fallback would hide typos that skew every score).
+    pub fn parse(s: &str) -> Result<Profile> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "interactive" => Ok(Profile::Interactive),
+            "bulk" => Ok(Profile::Bulk),
+            "balanced" => Ok(Profile::Balanced),
+            _ => bail!("unknown profile '{s}' (expected: interactive | bulk | balanced)"),
+        }
+    }
+}
+
 /// Quick-probe pruning line: decode ratio below this → dropped outright (after the baseline is set)
 const PRUNE_RATIO: f64 = 0.85;
 /// No pruning for the first N rounds; full probes establish a trustworthy best
@@ -96,6 +140,10 @@ const VRAM_WALL_MARGIN_MIB: u64 = 256;
 const LOG_TAIL_CAP: usize = 200;
 
 // ───────────────────────── Fixed probes ─────────────────────────
+
+/// One chat message (role, content) — the probe input format since P5 generalized
+/// probes from a single prompt to multi-turn message lists
+type Msg = (String, String);
 
 const CODE_PROMPT: &str =
     "Write a Python function `merge_intervals(list[list[int]]) -> list[list[int]]` \
@@ -123,18 +171,81 @@ after retry {} with latency {} ms and status pending.\n",
     s
 }
 
-/// Probe cases: (name, prompt, max_tokens, scored)
-fn probe_cases() -> Vec<(String, String, u32, bool)> {
+/// Tool definitions for the realistic-shape probe (P5): a coding agent's system
+/// prompt carries its tool schemas; the shape (not the exact text) is what matters.
+const CHAT_TOOLS: &str = r#"Available tools (JSON):
+[{"name":"read_file","description":"Read a UTF-8 file from the workspace","parameters":{"type":"object","properties":{"path":{"type":"string","description":"workspace-relative path"}},"required":["path"]}},
+{"name":"write_file","description":"Create or overwrite a file in the workspace","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
+{"name":"run_bash","description":"Run a shell command and return stdout and stderr","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}},
+{"name":"search","description":"Search the workspace for a regex pattern and list matching files","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"]}}]"#;
+
+/// Realistic-shape probe messages (P5): what a coding agent actually sends — a long
+/// system prompt (~8k tokens: instructions + tool definitions + past tool turns)
+/// plus a multi-turn exchange ending in a question. Nonce first (prefix-cache
+/// defense, same as long_prompt); max_tokens is small because the point is the
+/// prompt shape/scale real workloads stress, not generation length.
+fn chat_prompt() -> Vec<Msg> {
+    let nonce: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+        ^ std::process::id() as u64;
+    let mut system = format!(
+        "[probe-nonce {nonce:x}] You are a coding assistant working in a repository. \
+You can call the tools below; when done, answer the user's question directly.\n\n{CHAT_TOOLS}\n\n\
+Your past tool turns this session (context only, unrelated to the question):\n"
+    );
+    for i in 0..340 {
+        system.push_str(&format!(
+            "Turn {i}: read_file path=src/mod{i}.rs  run_bash command=\"cargo test mod{i}\"  result=ok ({i} assertions passed)\n"
+        ));
+    }
     vec![
-        ("warmup".to_string(), CODE_PROMPT.to_string(), 64, false),
-        ("short-512".to_string(), CODE_PROMPT.to_string(), 512, true),
+        ("system".to_string(), system),
+        (
+            "user".to_string(),
+            "The tests in src/mod7.rs are failing after the refactor.".to_string(),
+        ),
+        (
+            "assistant".to_string(),
+            "I'll look at the failing module first.".to_string(),
+        ),
+        (
+            "user".to_string(),
+            "Run the failing tests and suggest the minimal fix. Answer in one short paragraph."
+                .to_string(),
+        ),
+    ]
+}
+
+/// Probe cases: (name, chat messages, max_tokens, scored)
+fn probe_cases() -> Vec<(String, Vec<Msg>, u32, bool)> {
+    vec![
+        (
+            "warmup".to_string(),
+            vec![("user".to_string(), CODE_PROMPT.to_string())],
+            64,
+            false,
+        ),
+        (
+            "short-512".to_string(),
+            vec![("user".to_string(), CODE_PROMPT.to_string())],
+            512,
+            true,
+        ),
         (
             "short-1024".to_string(),
-            CODE_PROMPT.to_string(),
+            vec![("user".to_string(), CODE_PROMPT.to_string())],
             1024,
             true,
         ),
-        ("long-32k".to_string(), long_prompt(), 256, true),
+        (
+            "long-32k".to_string(),
+            vec![("user".to_string(), long_prompt())],
+            256,
+            true,
+        ),
+        ("chat-8k".to_string(), chat_prompt(), 64, true),
     ]
 }
 
@@ -152,14 +263,15 @@ struct Suite {
 }
 
 impl Suite {
-    fn score(&self, base: &Suite) -> f64 {
+    fn score(&self, base: &Suite, profile: Profile) -> f64 {
         let dr = self.decode / base.decode;
         let pr = if base.prefill > 0.0 {
             self.prefill / base.prefill
         } else {
             1.0
         };
-        W_DECODE * dr + W_PREFILL * pr
+        let (wd, wp) = profile.weights();
+        wd * dr + wp * pr
     }
 }
 
@@ -194,13 +306,17 @@ async fn get_metrics(http: &reqwest::Client, base: &str) -> Result<HashMap<Strin
 async fn probe(
     http: &reqwest::Client,
     base: &str,
-    prompt: &str,
+    messages: &[Msg],
     max_tokens: u32,
     timeout_secs: u64,
 ) -> Result<ProbeRow> {
     let before = get_metrics(http, base).await.unwrap_or_default();
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+        .collect();
     let payload = serde_json::json!({
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": msgs,
         "max_tokens": max_tokens,
         "temperature": 0,
         "top_p": 0.8,
@@ -239,25 +355,28 @@ async fn probe(
 }
 
 /// Run one probe suite. quick=true runs only warm-up + short-512 (one rep each); used for pruning.
+/// Full mode adds chat-8k (P5 realistic shape, ~8k-token prefill ≈ 2-3 min at the
+/// baseline's prefill rate — that cost lands on every scored pass).
 async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool) -> Result<Suite> {
     let cases = probe_cases();
     // Warm-up (unscored): mmap page faults and graph compilation on the first generation would pollute the measurements
-    if let Some((_, p, mt, _)) = cases.first() {
-        probe(http, base, p, *mt, 600).await?;
+    if let Some((_, msgs, mt, _)) = cases.first() {
+        probe(http, base, msgs, *mt, 600).await?;
     }
     let mut rows: Vec<(String, ProbeRow)> = Vec::new();
     let mut scored_decode: Vec<f64> = Vec::new();
     let mut long_prefill: Option<f64> = None;
     let rounds = if quick { 1 } else { reps.max(1) };
     for _ in 0..rounds {
-        for (name, prompt, max_tokens, scored) in &cases {
+        for (name, msgs, max_tokens, scored) in &cases {
             if quick && *name != "short-512" {
                 continue;
             }
             // long-32k's ~40k-token prefill runs at only ~50-70 t/s under the ncmoe baseline:
-            // a full pass takes 600-830s, and thermal throttling makes it slower — 1800s leaves a 2-3x margin
+            // a full pass takes 600-830s, and thermal throttling makes it slower — 1800s leaves a 2-3x margin.
+            // chat-8k's ~8k-token prefill is ~20x cheaper → the default 600s is plenty.
             let tmo = if *name == "long-32k" { 1800 } else { 600 };
-            let row = probe(http, base, prompt, *max_tokens, tmo).await?;
+            let row = probe(http, base, msgs, *max_tokens, tmo).await?;
             if let Some(d) = row.decode {
                 if *scored {
                     scored_decode.push(d);
@@ -875,6 +994,8 @@ struct Search {
     model: String,
     cmd_raw: String,
     base: Suite,
+    /// Workload profile for scoring (P5): every score uses these weights
+    profile: Profile,
     gpu_total: Option<u64>,
     health_timeout: u64,
     reps: usize,
@@ -1092,7 +1213,7 @@ impl Search {
                 }
             }
             Ok(tr) if is_control => {
-                let d = tr.suite.score(&self.base);
+                let d = tr.suite.score(&self.base, self.profile);
                 self.drift = Some(d);
                 self.control_done = true;
                 println!("✓ control round: score={d:.3} = environment drift factor; later scores are divided by it");
@@ -1113,7 +1234,7 @@ impl Search {
                 }
             }
             Ok(tr) => {
-                let raw = tr.suite.score(&self.base);
+                let raw = tr.suite.score(&self.base, self.profile);
                 let score = raw / self.drift.unwrap_or(1.0);
                 // Grab display values first; best moves tr later
                 let decode_tps = (tr.suite.decode * 10.0).round() / 10.0;
@@ -1561,6 +1682,17 @@ fn record_trial(
 
 pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     let cfg = Config::load(config_path)?;
+    // Profile resolution (P5): --profile wins, else the model's yaml profile, else
+    // balanced. An unknown value is a hard error — a typo must not silently change weights.
+    let profile = match args.profile.as_deref().or_else(|| {
+        cfg.models
+            .get(&args.model)
+            .and_then(|m| m.profile.as_deref())
+    }) {
+        Some(v) => Profile::parse(v)
+            .with_context(|| format!("invalid profile '{v}' for '{}'", args.model))?,
+        None => Profile::Balanced,
+    };
     let cmd_raw = tuner::model_cmd(&cfg, &args.model)?.to_string();
     let model_path = tuner::extract_model_path(&cmd_raw)
         .ok_or_else(|| anyhow!("cmd has no model file (-m); cannot tune"))?;
@@ -1611,8 +1743,10 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "[relama tune] trials : {} (reps={}, health-check timeout {}s)",
         args.trials, args.reps, health_timeout
     );
+    let (wd, wp) = profile.weights();
     println!(
-        "[relama tune] scoring: 0.6 x decode ratio + 0.4 x prefill ratio (vs baseline; failed candidates score {BAD_SCORE})\n"
+        "[relama tune] scoring: profile {} — {wd:.1} x decode ratio + {wp:.1} x prefill ratio (vs baseline; failed candidates score {BAD_SCORE})\n",
+        profile.label()
     );
 
     // Card total VRAM for the guard and the archive env (inert without nvidia-smi)
@@ -1690,6 +1824,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         model: args.model.clone(),
         cmd_raw: cmd_raw.clone(),
         base: base.suite,
+        profile,
         gpu_total,
         health_timeout,
         reps: args.reps,
@@ -1787,6 +1922,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "at": now_unix(),
         "model": args.model,
         "model_path": model_path,
+        "profile": profile.label(),
         "base_cmd": cmd_raw,
         "base_decode_tps": (base_decode * 10.0).round() / 10.0,
         "base_prefill_tps": (base_prefill * 10.0).round() / 10.0,
@@ -1939,8 +2075,41 @@ mod tests {
             decode: 100.0,
             prefill: 1000.0,
         };
-        // 0.6 × (100/50) + 0.4 × (1000/2000) = 1.4
-        assert!((s.score(&base) - 1.4).abs() < 1e-9);
+        // balanced (historical default): 0.6 × (100/50) + 0.4 × (1000/2000) = 1.4
+        assert!((s.score(&base, Profile::Balanced) - 1.4).abs() < 1e-9);
+        // Same suite, same base — the profile changes the score (P5 acceptance):
+        // interactive 0.8/0.2 → 0.8×2 + 0.2×0.5 = 1.7; bulk 0.2/0.8 → 0.2×2 + 0.8×0.5 = 0.8
+        assert!((s.score(&base, Profile::Interactive) - 1.7).abs() < 1e-9);
+        assert!((s.score(&base, Profile::Bulk) - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn profile_parse_case_insensitive_and_validated() {
+        assert_eq!(Profile::parse("Interactive").unwrap(), Profile::Interactive);
+        assert_eq!(Profile::parse("BULK").unwrap(), Profile::Bulk);
+        assert_eq!(Profile::parse("  balanced ").unwrap(), Profile::Balanced);
+        // unknown values are a hard error (a typo must not silently change weights)
+        let e = Profile::parse("fast").unwrap_err();
+        assert!(format!("{e:#}").contains("interactive | bulk | balanced"));
+    }
+
+    #[test]
+    fn chat_prompt_is_multi_turn_and_roughly_8k() {
+        let msgs = chat_prompt();
+        // Real chat shape: system (nonce + tools + past turns) → user → assistant → user
+        let roles: Vec<&str> = msgs.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
+        let system = &msgs[0].1;
+        // Nonce first (prefix-cache defense), tool schemas present
+        assert!(system.starts_with("[probe-nonce "));
+        assert!(system.contains("read_file"));
+        assert!(system.contains("run_bash"));
+        // Rough size: ~4 chars/token → the ~8k-token target lands in 20k..48k chars
+        let chars: usize = msgs.iter().map(|(_, c)| c.len()).sum();
+        assert!(
+            (20_000..48_000).contains(&chars),
+            "chat prompt is {chars} chars (target ~8k tokens)"
+        );
     }
 
     #[test]
@@ -2153,6 +2322,7 @@ mod tests {
                 decode: 90.0,
                 prefill: 1000.0,
             },
+            profile: Profile::Balanced,
             gpu_total: Some(gpu_total),
             health_timeout: 60,
             reps: 3,

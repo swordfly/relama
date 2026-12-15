@@ -402,7 +402,14 @@ async fn build_suggestion(st: &AppState, id: &str) -> anyhow::Result<(SuggestOut
     // archive calibration (P2): calibrated overhead term, measured headroom/red line, frontier.
     // An empty archive yields the default → cold start, behavior unchanged
     let calib = calibration::calibrate(&st.config_path, id, &model_path, &info, &hw);
-    let (suggestions, estimate) = tuner::recommend_with(id, &info, &hw, &tokens, &hist, &calib)?;
+    // workload envelope (P5): the model's yaml `envelope.minCtx` — ctx advice must not eat into it
+    let envelope_min = cfg
+        .models
+        .get(id)
+        .and_then(|m| m.envelope.as_ref())
+        .and_then(|e| e.min_ctx);
+    let (suggestions, estimate) =
+        tuner::recommend_with(id, &info, &hw, &tokens, &hist, &calib, envelope_min)?;
     let new_cmd = tuner::build_new_cmd(&tokens, &suggestions);
 
     let baseline = tuner::load_tuner_db(&st.config_path)

@@ -723,7 +723,15 @@ pub fn recommend(
     hw: &Hardware,
     tokens: &[String],
 ) -> Result<(Vec<Suggestion>, Estimate)> {
-    recommend_with(model_id, info, hw, tokens, &[], &Calibration::default())
+    recommend_with(
+        model_id,
+        info,
+        hw,
+        tokens,
+        &[],
+        &Calibration::default(),
+        None,
+    )
 }
 
 /// Recommendation with measured feedback: hist holds this model's successful load records on this machine.
@@ -733,6 +741,9 @@ pub fn recommend(
 /// calib is the archive-calibrated state (crate::calibration): the empirical overhead term, the
 /// measured headroom ledger (red line), and the bidirectional frontier. Its default value is a
 /// cold start: the static constants apply and behavior is unchanged.
+/// envelope_min is the workload envelope (P5, from the model's yaml `envelope.minCtx`): the
+/// minimum context the workload needs at runtime; ctx suggestions must not eat into it.
+/// None = unconstrained (old configs keep their behavior).
 pub fn recommend_with(
     model_id: &str,
     info: &GgufInfo,
@@ -740,6 +751,7 @@ pub fn recommend_with(
     tokens: &[String],
     hist: &[LoadRecord],
     calib: &Calibration,
+    envelope_min: Option<u64>,
 ) -> Result<(Vec<Suggestion>, Estimate)> {
     let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
     let mib = |b: u64| b / (1024 * 1024);
@@ -941,6 +953,16 @@ pub fn recommend_with(
     if let Some(cur) = cur_ctx {
         if est_max_ctx >= 1024 && cur > est_max_ctx && !measured_proof {
             let v = (est_max_ctx / 256) * 256;
+            // Workload envelope (P5): when the clamp target still falls below the
+            // envelope, the clamp is VRAM-correct but breaks the workload — say so
+            // explicitly instead of silently eating into it (12-14 compaction lesson).
+            let envelope_note = match envelope_min {
+                Some(m) if v < m => format!(
+                    "; NOTE: the workload envelope requires ctx >= {m} — clamping to {v} breaks the workload \
+(compaction / large requests will fail), free VRAM instead (offload / quantize)"
+                ),
+                _ => String::new(),
+            };
             suggestions.push(Suggestion {
                 flag: "c".into(),
                 current: Some(cur.to_string()),
@@ -948,7 +970,7 @@ pub fn recommend_with(
                 changed: v != cur,
                 reason: format!(
                     "current context {cur} exceeds what VRAM can afford (estimated ceiling {est_max_ctx});\
-                     KV cache costs ~{:.1}K per token and won't fit — startup will fail or OOM",
+                     KV cache costs ~{:.1}K per token and won't fit — startup will fail or OOM{envelope_note}",
                     kv_per_token / 1024.0
                 ),
                 impact: "critical",
@@ -970,8 +992,28 @@ pub fn recommend_with(
             let ran_v = calib
                 .ran(v, cur_ncmoe, ngl_pressure(cur_ngl.as_deref()))
                 .is_some();
-            if over_redline && !ran_v {
+            // Workload envelope (P5): a derived ctx below the envelope would eat into
+            // the workload (the 12-14 compaction lesson) → hold the suggestion back,
+            // show the retreat trade-offs, and state the shortfall (info-only entry,
+            // empty recommended → never auto-written).
+            let envelope_short = envelope_min.map(|m| v < m).unwrap_or(false);
+            if (over_redline || envelope_short) && !ran_v {
                 show_tradeoffs = true;
+                if envelope_short {
+                    let m = envelope_min.unwrap_or(0);
+                    suggestions.push(Suggestion {
+                        flag: "c".into(),
+                        current: None,
+                        recommended: String::new(),
+                        changed: false,
+                        reason: format!(
+                            "the workload envelope requires ctx >= {m}, but VRAM only affords {v} \
+— not suggesting a ctx below the envelope; retreat VRAM (trade-offs below) or raise the card's free memory"
+                        ),
+                        impact: "info",
+                        quality: None,
+                    });
+                }
             } else {
                 suggestions.push(Suggestion {
                     flag: "c".into(),
@@ -1732,8 +1774,16 @@ mod tests {
         let tokens = tokenize_cmd("llama-server -m x.gguf -ngl 99 -c 131072");
 
         // control: with no history, a -c shrink must be suggested
-        let (sug0, est0) =
-            recommend_with("t", &info, &hw16g(), &tokens, &[], &Calibration::default()).unwrap();
+        let (sug0, est0) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &[],
+            &Calibration::default(),
+            None,
+        )
+        .unwrap();
         assert!(sug0.iter().any(|s| s.flag == "c"));
         assert_eq!(est0.proven_at, None);
 
@@ -1746,6 +1796,7 @@ mod tests {
             &tokens,
             &hist,
             &Calibration::default(),
+            None,
         )
         .unwrap();
         assert!(
@@ -1763,8 +1814,16 @@ mod tests {
 
         // smaller ctx (tighter historical KV budget) → not proof
         let h1 = vec![rec("x.gguf", Some(65536), 0, Some("99"), true)];
-        let (sug, est) =
-            recommend_with("t", &info, &hw16g(), &tokens, &h1, &Calibration::default()).unwrap();
+        let (sug, est) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &h1,
+            &Calibration::default(),
+            None,
+        )
+        .unwrap();
         assert!(
             sug.iter().any(|s| s.flag == "c"),
             "-c should still be suggested when historical ctx is smaller"
@@ -1773,8 +1832,16 @@ mod tests {
 
         // loaded but never served a generation → not proof
         let h2 = vec![rec("x.gguf", Some(131072), 0, Some("99"), false)];
-        let (sug, _) =
-            recommend_with("t", &info, &hw16g(), &tokens, &h2, &Calibration::default()).unwrap();
+        let (sug, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &h2,
+            &Calibration::default(),
+            None,
+        )
+        .unwrap();
         assert!(
             sug.iter().any(|s| s.flag == "c"),
             "a record that never served cannot be proof"
@@ -1782,8 +1849,16 @@ mod tests {
 
         // different model file → old measurements void
         let h3 = vec![rec("other.gguf", Some(131072), 0, Some("99"), true)];
-        let (sug, _) =
-            recommend_with("t", &info, &hw16g(), &tokens, &h3, &Calibration::default()).unwrap();
+        let (sug, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &h3,
+            &Calibration::default(),
+            None,
+        )
+        .unwrap();
         assert!(
             sug.iter().any(|s| s.flag == "c"),
             "measurements of a different model file cannot be proof"
@@ -1823,8 +1898,16 @@ mod tests {
         let tokens = tokenize_cmd("llama-server -m x.gguf -ngl all -c 131072 -ctk q8_0 -ctv q8_0");
 
         // control: no history → the critical -ncmoe suggestion is present
-        let (sug0, _) =
-            recommend_with("t", &info, &hw16g(), &tokens, &[], &Calibration::default()).unwrap();
+        let (sug0, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &[],
+            &Calibration::default(),
+            None,
+        )
+        .unwrap();
         assert!(sug0
             .iter()
             .any(|s| s.flag == "ncmoe" && s.impact == "critical"));
@@ -1838,6 +1921,7 @@ mod tests {
             &tokens,
             &hist,
             &Calibration::default(),
+            None,
         )
         .unwrap();
         assert!(
@@ -1937,7 +2021,7 @@ mod tests {
         // -c unset: the engine derives a ctx from the remaining VRAM — the KV for it
         // (~1640 MiB) far exceeds the 524 MiB headroom → held back, trade-offs instead
         let tokens = tokenize_cmd("llama-server -m /m/q4.gguf -ncmoe 14 -ngl all");
-        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib).unwrap();
+        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib, None).unwrap();
 
         assert!(
             sug.iter().all(|s| s.flag != "c"),
@@ -1988,7 +2072,7 @@ mod tests {
         let hw = hw16g();
         let calib = crate::calibration::calibrate(&cfgp, "t", "x.gguf", &info, &hw);
         let tokens = tokenize_cmd("llama-server -m x.gguf -c 131072 -ncmoe 14 -ngl all");
-        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib).unwrap();
+        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib, None).unwrap();
 
         // the clamp (critical, concrete value) must be suppressed; only the info-only
         // KV-retreat note may remain under flag "c"
@@ -2019,7 +2103,7 @@ mod tests {
         let hw = hw16g();
         let tokens = tokenize_cmd("llama-server -m x.gguf");
         let calib = crate::calibration::calibrate(&cfgp, "t", "x.gguf", &info, &hw);
-        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib).unwrap();
+        let (sug, est) = recommend_with("t", &info, &hw, &tokens, &[], &calib, None).unwrap();
 
         assert_eq!(est.compute_mib, 120);
         assert_eq!(est.overhead_samples, 3);
@@ -2038,7 +2122,7 @@ mod tests {
 
         // control: the same call with a cold-start calibration keeps the static constant
         let (_, est0) =
-            recommend_with("t", &info, &hw, &tokens, &[], &Calibration::default()).unwrap();
+            recommend_with("t", &info, &hw, &tokens, &[], &Calibration::default(), None).unwrap();
         assert_eq!(est0.compute_mib, 640);
         assert_eq!(est0.overhead_samples, 0);
         assert_eq!(est0.max_ctx, 24576);
@@ -2306,7 +2390,8 @@ mod tests {
             None,
         );
         let calib = crate::calibration::calibrate(&cfgp, "t", "/m/x.gguf", &info, &hw);
-        let (sug, _) = recommend_with("t", &info, &hw, &tokens, &[], &calib).expect("suggestions");
+        let (sug, _) =
+            recommend_with("t", &info, &hw, &tokens, &[], &calib, None).expect("suggestions");
         let ctk = sug
             .iter()
             .find(|s| s.flag == "ctk")
@@ -2329,11 +2414,135 @@ mod tests {
         // no archive → no evidence → unverified, but the suggestion still appears
         let (_, cold) = tmp_cfg("kvq-cold");
         let calib = crate::calibration::calibrate(&cold, "t", "/m/x.gguf", &info, &hw);
-        let (sug, _) = recommend_with("t", &info, &hw, &tokens, &[], &calib).expect("suggestions");
+        let (sug, _) =
+            recommend_with("t", &info, &hw, &tokens, &[], &calib, None).expect("suggestions");
         let ctk = sug
             .iter()
             .find(|s| s.flag == "ctk")
             .expect("expected a ctk suggestion");
         assert_eq!(ctk.quality, Some("unverified"));
+    }
+
+    /// P5: the workload envelope must not be silently eaten — the clamp path warns
+    /// when its target falls below the envelope, the derive path holds back.
+    #[test]
+    fn envelope_constrains_ctx_suggestions() {
+        let info = fake_info(10 * 1024 * 1024 * 1024, 500 * 1024 * 1024, 131072);
+
+        // Clamp path: -c 131072 with no history → critical shrink suggestion exists.
+        // An envelope above the clamp target → the reason must say the clamp breaks the workload.
+        let tokens = tokenize_cmd("llama-server -m x.gguf -ngl 99 -c 131072");
+        let (sug, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &[],
+            &Calibration::default(),
+            Some(1_000_000),
+        )
+        .unwrap();
+        let c = sug
+            .iter()
+            .find(|s| s.flag == "c")
+            .expect("clamp suggestion");
+        assert_eq!(c.impact, "critical");
+        assert!(
+            c.reason
+                .contains("workload envelope requires ctx >= 1000000"),
+            "{}",
+            c.reason
+        );
+        assert!(c.reason.contains("compaction / large requests will fail"));
+        // No envelope → the reason is untouched (backward compatible)
+        let (sug0, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &[],
+            &Calibration::default(),
+            None,
+        )
+        .unwrap();
+        let c0 = sug0
+            .iter()
+            .find(|s| s.flag == "c")
+            .expect("clamp suggestion");
+        assert!(!c0.reason.contains("workload envelope"));
+        // Envelope below the clamp target → the clamp doesn't eat into it → no warning
+        let (sug2, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens,
+            &[],
+            &Calibration::default(),
+            Some(512),
+        )
+        .unwrap();
+        let c2 = sug2
+            .iter()
+            .find(|s| s.flag == "c")
+            .expect("clamp suggestion");
+        assert!(!c2.reason.contains("workload envelope"));
+
+        // Derive path: no -c set → cold start derives a ceiling (24576 here). An envelope
+        // above it holds the suggestion back; the held-back entry is info-only (empty
+        // recommended → never auto-written) and explains the shortfall.
+        let tokens_no_c = tokenize_cmd("llama-server -m x.gguf");
+        let (sug3, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens_no_c,
+            &[],
+            &Calibration::default(),
+            None,
+        )
+        .unwrap();
+        let c3 = sug3
+            .iter()
+            .find(|s| s.flag == "c" && !s.recommended.is_empty())
+            .expect("derived ctx suggestion");
+        assert_eq!(c3.impact, "advice");
+        let (sug4, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens_no_c,
+            &[],
+            &Calibration::default(),
+            Some(40000),
+        )
+        .unwrap();
+        let c4 = sug4
+            .iter()
+            .find(|s| s.flag == "c")
+            .expect("envelope info entry");
+        assert_eq!(c4.recommended, "");
+        assert_eq!(c4.impact, "info");
+        assert!(
+            c4.reason
+                .contains("workload envelope requires ctx >= 40000"),
+            "{}",
+            c4.reason
+        );
+        // envelope below the derived value → the suggestion stands
+        let (sug5, _) = recommend_with(
+            "t",
+            &info,
+            &hw16g(),
+            &tokens_no_c,
+            &[],
+            &Calibration::default(),
+            Some(1024),
+        )
+        .unwrap();
+        let c5 = sug5
+            .iter()
+            .find(|s| s.flag == "c" && !s.recommended.is_empty())
+            .expect("derived ctx suggestion stands");
+        assert_eq!(c5.impact, "advice");
     }
 }

@@ -83,6 +83,26 @@ pub struct ModelCfg {
     pub ttl: Option<i64>,
     #[serde(default)]
     pub filters: Option<Filters>,
+    /// Workload profile for the tuner's scoring weights (P5): "interactive" | "bulk" |
+    /// "balanced"; absent = balanced (the historical behavior). CLI --profile overrides.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Workload envelope (P5): what the client needs at runtime — e.g. a coding agent
+    /// needs its working context plus an output cap plus compaction headroom. Absent =
+    /// unconstrained (old configs keep their behavior).
+    #[serde(default)]
+    pub envelope: Option<Envelope>,
+}
+
+/// The workload envelope (P5): the minimum context the workload needs. Suggest-engine
+/// advice must not eat into it (the 2026-12-14 compaction lesson: running ctx with zero
+/// margin under the working set broke compaction with empty responses).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Envelope {
+    /// Minimum context size the workload requires; ctx suggestions stay at or above it
+    #[serde(default)]
+    pub min_ctx: Option<u64>,
 }
 
 /// Request-body parameter rewriting before forwarding
@@ -239,6 +259,24 @@ mod tests {
     fn test_windows_quoted_path_with_spaces() {
         let t = tokenize_impl(r#"prog "D:\My Models\a.gguf" -c 4096"#, true);
         assert_eq!(t, vec!["prog", "D:\\My Models\\a.gguf", "-c", "4096"]);
+    }
+
+    /// P5: per-model profile + envelope parse; old configs (no keys) stay None
+    #[test]
+    fn test_model_profile_and_envelope() {
+        let m: ModelCfg = serde_yaml::from_str(
+            "cmd: llama-server -m x.gguf\nprofile: interactive\nenvelope:\n  minCtx: 40000\n",
+        )
+        .unwrap();
+        assert_eq!(m.profile.as_deref(), Some("interactive"));
+        assert_eq!(m.envelope.unwrap().min_ctx, Some(40000));
+        // backward compat: neither key → None (old configs keep their behavior)
+        let m2: ModelCfg = serde_yaml::from_str("cmd: llama-server -m x.gguf\n").unwrap();
+        assert!(m2.profile.is_none());
+        assert!(m2.envelope.is_none());
+        // envelope with only minCtx absent → Some(Envelope) with min_ctx None
+        let m3: ModelCfg = serde_yaml::from_str("cmd: x\nenvelope: {}\n").unwrap();
+        assert!(m3.envelope.unwrap().min_ctx.is_none());
     }
 
     #[test]
