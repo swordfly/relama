@@ -177,6 +177,8 @@
   }
   .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
   .basecmp { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+  .regress { font-size: 12px; color: var(--red); background: rgba(248,81,73,.08);
+    border: 1px solid rgba(248,81,73,.45); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
 </style>
 </head>
 <body>
@@ -296,6 +298,13 @@ const I18N = {
     confirm_apply: 'Write the {n} selected parameters to relama.yaml.\nThe running model will be stopped; changes take effect on the next start. Continue?',
     applied: 'Applied',
     apply_failed: 'Apply failed: {err}',
+    regression_alert: '⚠ Decode regression: {cur} tok/s now vs {base} tok/s measured before the apply (−{drop}%, alert threshold {thr}%). Rolling back restores the pre-apply command.',
+    rollback: 'Roll back',
+    rollback_title: 'Restore the launch command from before the last apply (relama never rolls back on its own)',
+    confirm_rollback: 'Restore {model} to the launch command from before the last apply?\nThe running model will be stopped; changes take effect on the next start. Continue?',
+    rolled_back: 'Rolled back to the pre-apply command',
+    rollback_noop: 'Already at the pre-apply command; nothing changed',
+    rollback_failed: 'Rollback failed: {err}',
   },
   zh: {
     doc_title: 'relama · 模型热切换管理器',
@@ -371,6 +380,13 @@ const I18N = {
     confirm_apply: '将选中的 {n} 个参数写入 relama.yaml。\n运行中的模型会被停止，改动将在下次启动时生效。继续？',
     applied: '已应用',
     apply_failed: '应用失败: {err}',
+    regression_alert: '⚠ 解码回归：当前 {cur} tok/s，应用前实测 {base} tok/s（降 {drop}%，告警阈值 {thr}%）。回退即恢复应用前的命令。',
+    rollback: '回退',
+    rollback_title: '恢复为上次应用前的启动命令（relama 不会自动回退）',
+    confirm_rollback: '将 {model} 恢复为上次应用前的启动命令？\n运行中的模型会被停止，改动将在下次启动时生效。继续？',
+    rolled_back: '已回退到应用前的命令',
+    rollback_noop: '已是应用前的命令，未改动',
+    rollback_failed: '回退失败: {err}',
   },
 };
 
@@ -731,6 +747,18 @@ function renderSuggest() {
     html += '<div class="basecmp">📊 ' + esc(s) + '</div>';
   }
 
+  // P6: regression alert — decode fell more than the threshold below the pre-apply baseline;
+  // the rollback button below restores that baseline's command
+  if (j.regression) {
+    const r = j.regression;
+    html += '<div class="regress">' + esc(t('regression_alert', {
+      cur: r.current_decode_tps.toFixed(1),
+      base: r.baseline_decode_tps.toFixed(1),
+      drop: r.drop_pct.toFixed(1),
+      thr: r.threshold_pct.toFixed(0),
+    })) + '</div>';
+  }
+
   // Suggestion list
   if (!j.suggestions.length) {
     html += '<div class="sub" style="color:var(--green)">' + t('no_changes') + '</div>';
@@ -756,6 +784,10 @@ function renderSuggest() {
     + '<div class="cmdpre" id="cmd-pre">' + esc(j.new_cmd.join('\n')) + '</div>'
     + '<div class="modal-actions">'
     + '<button onclick="copyCmd()">' + t('copy_cmd') + '</button>'
+    // rollback target recorded (baselines written before P6 have none → button stays hidden)
+    + (j.baseline && j.baseline.prev_cmd
+      ? '<button onclick="doRollback()" title="' + esc(t('rollback_title')) + '">' + t('rollback') + '</button>'
+      : '')
     + '<button onclick="closeSuggest()">' + t('close') + '</button>'
     + '<button class="primary" onclick="doApplySuggest()">' + t('apply_selected') + '</button>'
     + '</div>';
@@ -790,6 +822,22 @@ async function doApplySuggest() {
     refreshModels();
   } catch (e) {
     toast(t('apply_failed', { err: e.message }), true);
+  }
+}
+
+// P6: explicit rollback — restores the pre-apply cmd; relama never does this on its own
+async function doRollback() {
+  if (!sugModel) return;
+  if (!confirm(t('confirm_rollback', { model: sugModel }))) return;
+  try {
+    const r = await fetch('/api/models/' + encodeURIComponent(sugModel) + '/rollback', { method: 'POST' });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || t('http_err', { n: r.status }));
+    toast(j.restored ? t('rolled_back') : t('rollback_noop'));
+    closeSuggest();
+    refreshModels();
+  } catch (e) {
+    toast(t('rollback_failed', { err: e.message }), true);
   }
 }
 
