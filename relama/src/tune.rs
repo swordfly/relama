@@ -58,7 +58,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -583,6 +583,26 @@ fn log_tail(log: &Arc<Mutex<VecDeque<String>>>) -> String {
     g.iter().skip(start).cloned().collect::<Vec<_>>().join("\n")
 }
 
+// Same line shape manager.rs parses from serving logs:
+// speculative decoding: draft acceptance = 0.578 (  519 accepted /   898 generated), mean len =  2.16
+static RE_DRAFT: OnceLock<regex::Regex> = OnceLock::new();
+
+/// Last draft acceptance rate (0..1) in the trial's log ring — llama-server prints
+/// the line after each generation, so the tail holds the most recent probe's rate.
+/// None when no draft model ran or no matching line survived the ring buffer.
+fn last_draft_acceptance(log: &Arc<Mutex<VecDeque<String>>>) -> Option<f64> {
+    let re = RE_DRAFT.get_or_init(|| {
+        regex::Regex::new(
+            r"draft acceptance =\s*([\d.]+)\s*\(\s*\d+\s*accepted\s*/\s*\d+\s*generated\)",
+        )
+        .unwrap()
+    });
+    let g = log.lock().unwrap_or_else(|p| p.into_inner());
+    g.iter()
+        .rev()
+        .find_map(|l| re.captures(l).and_then(|c| c[1].parse::<f64>().ok()))
+}
+
 /// Poll nvidia-smi until VRAM usage drops below the threshold (max 180s).
 /// On Windows the driver does not reclaim memory right after a large process is
 /// force-killed, so the next trial would fight for VRAM and hang generation
@@ -703,6 +723,8 @@ struct TrialResult {
     pruned: bool,
     /// Canary outputs at temp 0 (P4); empty = no quality evidence (pruned or canary failure)
     canary: Vec<String>,
+    /// Draft acceptance rate from the server log (§3.4 quality proxy); None without a draft model
+    draft_accept: Option<f64>,
 }
 
 /// One trial: spawn → (with a gate set, run the quick probes first and prune on
@@ -763,6 +785,8 @@ async fn run_trial(
         peak_mib,
         pruned,
         canary,
+        // The log ring survives stop(); the reader task ends when the pipes close
+        draft_accept: last_draft_acceptance(&trial.log),
     })
 }
 
@@ -1278,6 +1302,7 @@ impl Search {
                 let decode_tps = (tr.suite.decode * 10.0).round() / 10.0;
                 let prefill_tps = (tr.suite.prefill * 10.0).round() / 10.0;
                 let ttft_secs = (tr.suite.ttft * 10.0).round() / 10.0;
+                let draft_accept = tr.draft_accept;
                 let peak_mib = tr.peak_mib;
                 // P4 quality gate: canary consistency vs the baseline outputs. KV
                 // quantization / ncmoe-boundary changes alter numerical behavior —
@@ -1292,8 +1317,11 @@ impl Search {
                     (Some(q), false) => format!("  quality={q:.2}"),
                     (None, _) => String::new(),
                 };
+                let draft_note = draft_accept
+                    .map(|a| format!("  draft={a:.2}"))
+                    .unwrap_or_default();
                 println!(
-                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  ttft={ttft_secs}s  peak VRAM={} MiB  {:.0}s{quality_note}",
+                    "✓ score={score:.3}  decode={decode_tps} t/s ({:.2}x)  prefill={prefill_tps} t/s ({:.2}x)  ttft={ttft_secs}s{draft_note}  peak VRAM={} MiB  {:.0}s{quality_note}",
                     tr.suite.decode / self.base.decode,
                     tr.suite.prefill / self.base.prefill,
                     peak_mib,
@@ -1324,6 +1352,7 @@ impl Search {
                         "decode_tps": decode_tps,
                         "prefill_tps": prefill_tps,
                         "ttft_secs": ttft_secs,
+                        "draft_accept": draft_accept,
                         "peak_mem_mb": peak_mib,
                         "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
                     }));
@@ -1353,6 +1382,7 @@ impl Search {
                         "decode_tps": decode_tps,
                         "prefill_tps": prefill_tps,
                         "ttft_secs": ttft_secs,
+                        "draft_accept": draft_accept,
                         "consistency": consistency,
                         "peak_mem_mb": peak_mib,
                         "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
@@ -1703,6 +1733,7 @@ fn record_trial(
             decode_tps: Some(t.suite.decode),
             prefill_tps: Some(t.suite.prefill),
             quality_consistency: quality,
+            draft_accept: t.draft_accept,
         },
         None => archive::Measured::default(),
     };
@@ -1979,6 +2010,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             "decode_tps": (tr.suite.decode * 10.0).round() / 10.0,
             "prefill_tps": (tr.suite.prefill * 10.0).round() / 10.0,
             "ttft_secs": (tr.suite.ttft * 10.0).round() / 10.0,
+            "draft_accept": tr.draft_accept,
             "peak_mem_mb": tr.peak_mib,
             "consistency": canary_consistency(&tr.canary, &search.base_outputs),
         })),
@@ -2221,6 +2253,27 @@ mod tests {
         let m = parse_metrics(text);
         assert_eq!(m.get("llamacpp:tokens_predicted_total"), Some(&1234.0));
         assert_eq!(m.get("llamacpp:prompt_seconds_total"), Some(&5.5));
+    }
+
+    #[test]
+    fn last_draft_acceptance_reads_newest_log_line() {
+        let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        // no draft model ran → no line → None
+        assert_eq!(last_draft_acceptance(&log), None);
+        {
+            let mut g = log.lock().unwrap();
+            g.push_back(
+                "speculative decoding: draft acceptance = 0.510 (  100 accepted /   196 generated), mean len =  1.51"
+                    .to_string(),
+            );
+            g.push_back("eval time =   11155.39 ms /   528 tokens".to_string());
+            g.push_back(
+                "speculative decoding: draft acceptance = 0.578 (  519 accepted /   898 generated), mean len =  2.16"
+                    .to_string(),
+            );
+        }
+        // newest matching line wins, not the first
+        assert!((last_draft_acceptance(&log).unwrap() - 0.578).abs() < 1e-9);
     }
 
     #[test]

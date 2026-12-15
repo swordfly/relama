@@ -65,6 +65,11 @@ pub struct Measured {
     /// None = not measured (pruned trials, canary failure, or pre-P4 events)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_consistency: Option<f64>,
+    /// Speculative-decoding draft acceptance rate 0..1 (design §3.4: quality proxy
+    /// for spec-draft-n-max candidates). None = no draft model ran, or the log line
+    /// wasn't in the trial's log tail; load events don't carry it (no generation yet)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_accept: Option<f64>,
 }
 
 /// Machine context the numbers were measured under (calibration needs it: the same
@@ -330,6 +335,34 @@ mod tests {
             .unwrap();
         let _ = writeln!(f, "{{not json");
         assert_eq!(load_events(&cfgp).len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_accept_roundtrip_and_backward_compat() {
+        let (dir, cfgp) = tmp_cfg("draft");
+        record(
+            &cfgp,
+            EventKind::Trial,
+            "q4",
+            "llama-server -m /m/x.gguf -c 32768 --spec-draft-n-max 3",
+            Outcome::Ok,
+            Measured {
+                decode_tps: Some(96.0),
+                draft_accept: Some(0.578),
+                ..Default::default()
+            },
+            Env::default(),
+            None,
+        );
+        let evs = load_events(&cfgp);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].measured.draft_accept, Some(0.578));
+        // legacy events: field absent from the line → serde default → None,
+        // and serialization skips None so old consumers see unchanged JSON
+        let json = serde_json::to_string(&Measured::default()).unwrap();
+        assert!(!json.contains("draft_accept"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
