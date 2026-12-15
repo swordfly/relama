@@ -1988,10 +1988,21 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
                     decode_tps: Some(best_tr.suite.decode),
                     prompt_tps: Some(best_tr.suite.prefill),
                     new_cmd: new_tokens.join(" "),
+                    // P6 closed loop: remember what we replaced, with its measured speeds,
+                    // so the post-apply check can alert and `relama rollback` can restore it
+                    prev_cmd: Some(tuner::tokenize_cmd(&cmd_raw).join(" ")),
+                    prev_decode_tps: Some(base_decode),
+                    prev_prompt_tps: Some(base_prefill),
                 },
             )?;
             println!("\n✓ wrote back to relama.yaml and updated the relama-tuner.json baseline");
             println!("  Relama hot-reloads it automatically while running; otherwise it takes effect on the next start.");
+            println!(
+                "  Verification: the suggest view alerts if measured decode drops >{:.0}% below the pre-apply {:.1} t/s; undo with `relama rollback {}`.",
+                tuner::REGRESSION_THRESHOLD * 100.0,
+                base_decode,
+                args.model
+            );
         }
     } else {
         println!("\nRe-run with --apply to write the best parameters back to relama.yaml (or paste the command above into the config manually).");

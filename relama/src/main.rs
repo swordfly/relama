@@ -81,32 +81,58 @@ async fn run(args: Vec<String>) -> Result<()> {
     let cli = Cli::parse_from(std::iter::once("relama".to_string()).chain(args.clone()));
     let config_path = resolve_config_path(cli.effective_config());
 
-    // subcommand branch: tune is offline parameter tuning; it doesn't start the proxy service
-    if let Some(Command::Tune {
-        model,
-        trials,
-        reps,
-        knobs,
-        apply,
-        port_start,
-        force,
-        profile,
-    }) = cli.command
-    {
-        return tune::run_tune(
-            &config_path,
-            &tune::TuneArgs {
-                model,
-                trials,
-                reps,
-                knobs,
-                apply,
-                port_start,
-                force,
-                profile,
-            },
-        )
-        .await;
+    // subcommand branches: offline tools; they don't start the proxy service
+    match cli.command {
+        Some(Command::Tune {
+            model,
+            trials,
+            reps,
+            knobs,
+            apply,
+            port_start,
+            force,
+            profile,
+        }) => {
+            return tune::run_tune(
+                &config_path,
+                &tune::TuneArgs {
+                    model,
+                    trials,
+                    reps,
+                    knobs,
+                    apply,
+                    port_start,
+                    force,
+                    profile,
+                },
+            )
+            .await;
+        }
+        Some(Command::Rollback { model }) => {
+            // P6: explicit user action — relama never rolls back on its own; this is the
+            // "rollback needs user confirmation" half of the apply-verification loop
+            return match tuner::rollback_model(&config_path, &model) {
+                Ok(r) => {
+                    if r.restored {
+                        println!("✓ restored the pre-apply cmd for '{model}':\n  {}", r.cmd);
+                        println!("  hot reload picks it up within 3 seconds; a running model restarts with the restored parameters.");
+                    } else {
+                        println!("'{model}' already runs the pre-apply cmd; nothing changed.");
+                    }
+                    if let (Some(d), Some(p)) = (r.prev_decode_tps, r.prev_prompt_tps) {
+                        println!(
+                            "  measured before the apply: decode {d:.1} t/s, prefill {p:.0} t/s"
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("rollback failed: {e:#}");
+                    Err(e)
+                }
+            };
+        }
+        None => {}
     }
 
     // Pre-scan the yaml's server: section (fall back to defaults on parse failure). Log init must
@@ -181,6 +207,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         .route("/api/models/{id}/stop", post(api::stop_model))
         .route("/api/models/{id}/suggest", get(api::suggest))
         .route("/api/models/{id}/apply-suggest", post(api::apply_suggest))
+        .route("/api/models/{id}/rollback", post(api::rollback_model))
         .fallback(proxy::proxy_handler)
         .with_state(state);
 
@@ -395,6 +422,13 @@ enum Command {
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
     },
+
+    /// Restore a model's launch command to what it was before the last tuner apply
+    /// (the baseline in relama-tuner.json records the replaced cmd and its measured speeds)
+    Rollback {
+        /// Model id (the key under models: in the yaml)
+        model: String,
+    },
 }
 
 impl Cli {
@@ -566,6 +600,18 @@ mod tests {
         }
         // without a subcommand, command is None and the normal proxy flow runs
         assert!(cli(&[]).command.is_none());
+    }
+
+    #[test]
+    fn rollback_subcommand_parsed() {
+        let c = cli(&["rollback", "qwen4"]);
+        match c.command {
+            Some(Command::Rollback { model }) => assert_eq!(model, "qwen4"),
+            _ => panic!("expected the Rollback subcommand"),
+        }
+        // rollback without a model id is a usage error
+        let e = Cli::try_parse_from(["relama", "rollback"]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 
     #[test]

@@ -208,6 +208,32 @@ pub async fn stop_model(State(st): State<AppState>, Path(id): Path<String>) -> R
     }
 }
 
+/// POST /api/models/{id}/rollback — P6: restore the cmd from before the last tuner apply.
+/// Explicit by design (alert-only policy: relama never rolls back on its own); hot reload
+/// takes effect within 3 seconds, a running model is stopped and restarts with the old cmd.
+pub async fn rollback_model(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    match tuner::rollback_model(&st.config_path, &id) {
+        Ok(r) => Json(serde_json::json!({
+            "ok": true,
+            "restored": r.restored,
+            "cmd": r.cmd,
+            "prev_decode_tps": r.prev_decode_tps,
+            "prev_prompt_tps": r.prev_prompt_tps,
+            "message": if r.restored {
+                "previous cmd written to the config; hot reload takes effect within 3 seconds (a running model is stopped; the next start uses it)"
+            } else {
+                "the config already holds the previous cmd; nothing changed"
+            },
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn ping() -> Response {
     ([(header::CONTENT_TYPE, "text/plain")], "pong").into_response()
 }
@@ -387,6 +413,9 @@ struct SuggestOut {
     baseline: Option<tuner::TunerBaseline>,
     /// Current measured speed (has a value while running; used to compare against the baseline)
     current_perf: Option<PerfSample>,
+    /// P6: set when the running model's decode is more than the threshold below the
+    /// pre-apply baseline — the alert surface; prev_cmd inside is the rollback target
+    regression: Option<tuner::RegressionAlert>,
 }
 
 async fn build_suggestion(st: &AppState, id: &str) -> anyhow::Result<(SuggestOut, Vec<String>)> {
@@ -421,6 +450,16 @@ async fn build_suggestion(st: &AppState, id: &str) -> anyhow::Result<(SuggestOut
         .map(|m| *m.perf.lock().unwrap())
         .unwrap_or(None);
 
+    // P6 closed loop: post-apply verification. Compare the live decode speed (EMA — smoothed
+    // across requests, so single-sample jitter cannot fire the alert) against the pre-apply
+    // measurement stored at apply time; > 5% down → alert carrying the rollback target.
+    let current_decode = current_perf
+        .as_ref()
+        .and_then(|p| p.decode_tps_ema.or(p.decode_tps));
+    let regression = baseline
+        .as_ref()
+        .and_then(|b| tuner::regression_check(b, current_decode, tuner::REGRESSION_THRESHOLD));
+
     let out = SuggestOut {
         model: id.to_string(),
         gguf: info,
@@ -430,6 +469,7 @@ async fn build_suggestion(st: &AppState, id: &str) -> anyhow::Result<(SuggestOut
         new_cmd: new_cmd.clone(),
         baseline,
         current_perf,
+        regression,
     };
     Ok((out, new_cmd))
 }
@@ -505,18 +545,25 @@ pub async fn apply_suggest(
         .get(&id)
         .map(|m| *m.perf.lock().unwrap())
         .unwrap_or(None);
+    let decode_tps = perf
+        .as_ref()
+        .and_then(|p| p.decode_tps_ema.or(p.decode_tps));
+    let prompt_tps = perf
+        .as_ref()
+        .and_then(|p| p.prompt_tps_ema.or(p.prompt_tps));
     let baseline = tuner::TunerBaseline {
         applied_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
-        decode_tps: perf
-            .as_ref()
-            .and_then(|p| p.decode_tps_ema.or(p.decode_tps)),
-        prompt_tps: perf
-            .as_ref()
-            .and_then(|p| p.prompt_tps_ema.or(p.prompt_tps)),
+        decode_tps,
+        prompt_tps,
         new_cmd: new_tokens.join(" "),
+        // P6 closed loop: the replaced cmd + its measured speeds → post-apply alert reference
+        // and the rollback target (`relama rollback <model>` / POST .../rollback)
+        prev_cmd: Some(tokens.join(" ")),
+        prev_decode_tps: decode_tps,
+        prev_prompt_tps: prompt_tps,
     };
     let _ = tuner::save_tuner_baseline(&st.config_path, &id, &baseline);
 

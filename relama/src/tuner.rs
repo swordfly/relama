@@ -1317,6 +1317,17 @@ pub struct TunerBaseline {
     pub decode_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
     pub new_cmd: String,
+    /// P6 closed loop: the cmd in place just before this apply — the rollback target.
+    /// Baselines written before P6 lack the field → None → no regression check, and
+    /// rollback reports "no target" instead of guessing.
+    #[serde(default)]
+    pub prev_cmd: Option<String>,
+    /// P6: measured decode speed of that previous cmd (post-apply verification reference)
+    #[serde(default)]
+    pub prev_decode_tps: Option<f64>,
+    /// P6: measured prefill speed of that previous cmd
+    #[serde(default)]
+    pub prev_prompt_tps: Option<f64>,
 }
 
 pub fn load_tuner_db(config_path: &str) -> serde_json::Map<String, serde_json::Value> {
@@ -1335,6 +1346,93 @@ pub fn save_tuner_baseline(config_path: &str, model_id: &str, b: &TunerBaseline)
     db.insert(model_id.to_string(), serde_json::to_value(b)?);
     std::fs::write(path, serde_json::to_string_pretty(&db)?)?;
     Ok(())
+}
+
+// ───────────────── Phase 6: post-apply verification (alert) and rollback ─────────────────
+
+/// Post-apply verification threshold: when the currently measured decode speed sits more
+/// than this fraction below the pre-apply baseline, the suggest view raises an alert.
+/// 5% is the redesign doc's figure ("regression > 5% triggers the alert"); the EMA across
+/// requests is what gets compared, so single-request jitter does not fire it.
+pub const REGRESSION_THRESHOLD: f64 = 0.05;
+
+/// The alert payload: what regressed, by how much, and what to restore.
+#[derive(Debug, Serialize, Clone)]
+pub struct RegressionAlert {
+    pub current_decode_tps: f64,
+    pub baseline_decode_tps: f64,
+    /// drop relative to the baseline, in percent (12.3 = 12.3% slower)
+    pub drop_pct: f64,
+    pub threshold_pct: f64,
+    /// cmd to restore; empty when the baseline predates rollback support
+    pub prev_cmd: String,
+}
+
+/// Compare a current decode speed (usually the EMA) against the baseline recorded at apply.
+/// Alerts only when the baseline carries a pre-apply measurement and the current speed fell
+/// more than `threshold` (fraction) below it — improvements, noise, and unverifiable old
+/// baselines all return None.
+pub fn regression_check(
+    b: &TunerBaseline,
+    current_decode: Option<f64>,
+    threshold: f64,
+) -> Option<RegressionAlert> {
+    let base = b.prev_decode_tps?;
+    let cur = current_decode?;
+    if base <= 0.0 || cur <= 0.0 || cur >= base * (1.0 - threshold) {
+        return None;
+    }
+    Some(RegressionAlert {
+        current_decode_tps: cur,
+        baseline_decode_tps: base,
+        drop_pct: (base - cur) / base * 100.0,
+        threshold_pct: threshold * 100.0,
+        prev_cmd: b.prev_cmd.clone().unwrap_or_default(),
+    })
+}
+
+/// Outcome of a rollback (for CLI/API reporting).
+#[derive(Debug)]
+pub struct RollbackResult {
+    /// true when relama.yaml was rewritten; false when it already held the previous cmd
+    pub restored: bool,
+    /// the cmd the config now holds (the pre-apply one)
+    pub cmd: String,
+    pub prev_decode_tps: Option<f64>,
+    pub prev_prompt_tps: Option<f64>,
+}
+
+/// Restore the cmd that was in place before the last apply (relama-tuner.json baseline).
+/// This never runs on its own — it exists to be called by an explicit user action
+/// (`relama rollback <model>` or POST /api/models/{id}/rollback), which is how the
+/// redesign doc's "rollback needs user confirmation" is enforced. Hot reload picks the
+/// change up within 3 seconds; a running model is stopped and restarts with the old cmd.
+pub fn rollback_model(config_path: &str, model_id: &str) -> Result<RollbackResult> {
+    let db = load_tuner_db(config_path);
+    let b: TunerBaseline = db
+        .get(model_id)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .with_context(|| format!("no baseline recorded for '{model_id}' — nothing to roll back"))?;
+    let prev = b.prev_cmd.filter(|s| !s.trim().is_empty()).with_context(|| {
+        format!(
+            "the baseline for '{model_id}' has no previous command recorded (written before rollback support); restore the old cmd manually"
+        )
+    })?;
+    let cfg = Config::load(config_path)?;
+    let cur_cmd = model_cmd(&cfg, model_id)?;
+    let outcome = |restored| RollbackResult {
+        restored,
+        cmd: prev.clone(),
+        prev_decode_tps: b.prev_decode_tps,
+        prev_prompt_tps: b.prev_prompt_tps,
+    };
+    // rewrite writes one token per line, so the config's cmd is multi-line while prev_cmd is
+    // space-joined — compare token lists, not raw text (whitespace-normalized equality)
+    if tokenize_cmd(cur_cmd) == tokenize_cmd(&prev) {
+        return Ok(outcome(false)); // already rolled back (or never applied); nothing to do
+    }
+    rewrite_model_cmd(config_path, model_id, &tokenize_cmd(&prev))?;
+    Ok(outcome(true))
 }
 
 /// reserved key in relama-tuner.json holding tuning history (model ids never start with _)
@@ -2168,6 +2266,9 @@ mod tests {
                 decode_tps: Some(50.0),
                 prompt_tps: None,
                 new_cmd: "x".into(),
+                prev_cmd: None,
+                prev_decode_tps: None,
+                prev_prompt_tps: None,
             },
         )
         .unwrap();
@@ -2185,6 +2286,151 @@ mod tests {
         assert_eq!(evs[0].env.gpu_total_mib, Some(16384));
         assert_eq!(evs[0].model_path, "/m/a.gguf");
         assert_eq!(evs[0].hash, evs[1].hash);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P6: baselines written before the prev_* fields still parse (fields default to None)
+    #[test]
+    fn baseline_prev_fields_are_backward_compatible() {
+        // pre-P6 row: no prev_* keys at all
+        let old: TunerBaseline = serde_json::from_str(
+            r#"{"applied_at":1,"decode_tps":50.0,"prompt_tps":null,"new_cmd":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.prev_cmd, None);
+        assert_eq!(old.prev_decode_tps, None);
+        assert_eq!(old.prev_prompt_tps, None);
+        // round-trip with the fields set
+        let b = TunerBaseline {
+            applied_at: 2,
+            decode_tps: Some(60.0),
+            prompt_tps: Some(800.0),
+            new_cmd: "new".into(),
+            prev_cmd: Some("old".into()),
+            prev_decode_tps: Some(50.0),
+            prev_prompt_tps: Some(700.0),
+        };
+        let v = serde_json::to_value(&b).unwrap();
+        let back: TunerBaseline = serde_json::from_value(v).unwrap();
+        assert_eq!(back.prev_cmd.as_deref(), Some("old"));
+        assert_eq!(back.prev_decode_tps, Some(50.0));
+    }
+
+    /// P6: the regression check fires only on real drops below the threshold
+    #[test]
+    fn regression_check_flags_only_real_drops() {
+        let b = |prev: Option<f64>| TunerBaseline {
+            applied_at: 0,
+            decode_tps: None,
+            prompt_tps: None,
+            new_cmd: String::new(),
+            prev_cmd: Some("old cmd".into()),
+            prev_decode_tps: prev,
+            prev_prompt_tps: None,
+        };
+        // 100 → 94: 6% drop over the 5% threshold → alert carrying the old cmd
+        let a = regression_check(&b(Some(100.0)), Some(94.0), REGRESSION_THRESHOLD)
+            .expect("6% drop must alert");
+        assert!((a.drop_pct - 6.0).abs() < 1e-9);
+        assert_eq!(a.threshold_pct, 5.0);
+        assert_eq!(a.prev_cmd, "old cmd");
+        // 100 → 96: 4% drop, inside the threshold → quiet
+        assert!(regression_check(&b(Some(100.0)), Some(96.0), REGRESSION_THRESHOLD).is_none());
+        // faster than baseline → quiet; exactly at the threshold edge → quiet (>= check)
+        assert!(regression_check(&b(Some(100.0)), Some(105.0), REGRESSION_THRESHOLD).is_none());
+        assert!(regression_check(&b(Some(100.0)), Some(95.0), REGRESSION_THRESHOLD).is_none());
+        // unverifiable inputs → quiet: no baseline measurement, no current sample, non-positive
+        assert!(regression_check(&b(None), Some(94.0), REGRESSION_THRESHOLD).is_none());
+        assert!(regression_check(&b(Some(100.0)), None, REGRESSION_THRESHOLD).is_none());
+        assert!(regression_check(&b(Some(0.0)), Some(94.0), REGRESSION_THRESHOLD).is_none());
+        // custom threshold: a 6% drop stays quiet at 10%
+        assert!(regression_check(&b(Some(100.0)), Some(94.0), 0.10).is_none());
+    }
+
+    /// P6: rollback restores the pre-apply cmd, is idempotent, and refuses when there is no target
+    #[test]
+    fn rollback_restores_prev_cmd() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("relama-rollback-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfgp = dir.join("relama.yaml");
+        let cfgp_s = cfgp.to_str().unwrap();
+        let old_cmd = "llama-server -m /m/a.gguf -ngl 99 -c 32768";
+        std::fs::write(
+            cfgp_s,
+            format!("models:\n  q4:\n    cmd: |\n      {old_cmd}\n"),
+        )
+        .unwrap();
+
+        // simulate an apply: rewrite to a new cmd, record the baseline with the rollback pair
+        rewrite_model_cmd(cfgp_s, "q4", &tokenize_cmd(&format!("{old_cmd} -ncmoe 14"))).unwrap();
+        save_tuner_baseline(
+            cfgp_s,
+            "q4",
+            &TunerBaseline {
+                applied_at: 1,
+                decode_tps: Some(60.0),
+                prompt_tps: None,
+                new_cmd: format!("{old_cmd} -ncmoe 14"),
+                prev_cmd: Some(old_cmd.into()),
+                prev_decode_tps: Some(50.0),
+                prev_prompt_tps: Some(700.0),
+            },
+        )
+        .unwrap();
+
+        let r = rollback_model(cfgp_s, "q4").unwrap();
+        assert!(r.restored);
+        assert_eq!(r.cmd, old_cmd);
+        assert_eq!(r.prev_decode_tps, Some(50.0));
+        assert_eq!(r.prev_prompt_tps, Some(700.0));
+        let cfg = Config::load(cfgp_s).unwrap();
+        // the restored cmd matches token-for-token (rewrite stores one token per line)
+        assert_eq!(tokenize_cmd(&cfg.models["q4"].cmd), tokenize_cmd(old_cmd));
+
+        // second rollback: already at the previous cmd → no write, still reported as the target
+        let r2 = rollback_model(cfgp_s, "q4").unwrap();
+        assert!(!r2.restored);
+        assert_eq!(
+            tokenize_cmd(&Config::load(cfgp_s).unwrap().models["q4"].cmd),
+            tokenize_cmd(old_cmd)
+        );
+
+        // no baseline at all → clear error, nothing written
+        let err = rollback_model(cfgp_s, "nosuch").unwrap_err().to_string();
+        assert!(err.contains("nothing to roll back"), "{err}");
+
+        // baseline without prev_cmd (pre-P6 row) → refuses instead of guessing
+        save_tuner_baseline(
+            cfgp_s,
+            "q5",
+            &TunerBaseline {
+                applied_at: 2,
+                decode_tps: None,
+                prompt_tps: None,
+                new_cmd: "x".into(),
+                prev_cmd: None,
+                prev_decode_tps: None,
+                prev_prompt_tps: None,
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            cfgp_s,
+            format!(
+                "models:\n  q4:\n    cmd: |\n      {old_cmd}\n  q5:\n    cmd: |\n      llama-server -m /m/b.gguf\n"
+            ),
+        )
+        .unwrap();
+        let err = rollback_model(cfgp_s, "q5").unwrap_err().to_string();
+        assert!(err.contains("no previous command"), "{err}");
+        assert_eq!(
+            Config::load(cfgp_s).unwrap().models["q5"].cmd.trim(),
+            "llama-server -m /m/b.gguf"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
