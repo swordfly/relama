@@ -30,8 +30,9 @@ server:
 logLevel: info
 
 # Seconds to wait for a model to pass the health check. Default: 120.
-# Raise this for large models that load slowly (e.g., 600 for 35B-class models).
-healthCheckTimeout: 600
+# Measured cold load of the current model is ~50s; 180 leaves headroom while making a hung
+# spawn fail in ~3 minutes instead of 10. Raise further only for slower-loading models.
+healthCheckTimeout: 180
 
 # API key protection. Off by default (LAN access needs no key).
 # To enable, uncomment the lines below. Clients must send "Authorization: Bearer <key>"
