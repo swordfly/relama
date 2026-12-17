@@ -57,6 +57,21 @@ async fn http_ping(addr: &str) -> bool {
     }
 }
 
+/// Probe address for the listen address: 0.0.0.0 isn't routable, so probe the loopback instead.
+fn probe_addr(listen: &str) -> String {
+    listen
+        .rsplit_once(':')
+        .map(|(h, p)| {
+            let h = if h == "0.0.0.0" {
+                "127.0.0.1".to_string()
+            } else {
+                h.to_string()
+            };
+            format!("{h}:{p}")
+        })
+        .unwrap_or_else(|| listen.to_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -214,7 +229,25 @@ async fn run(args: Vec<String>) -> Result<()> {
         .fallback(proxy::proxy_handler)
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    let listener = match tokio::net::TcpListener::bind(&listen).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            // The port is held by another process — most often a previous relama instance that
+            // survived (or a zombie whose listener never died). Probe it so the message says what
+            // to do instead of only printing the OS error.
+            let probe = probe_addr(&listen);
+            if http_ping(&probe).await {
+                anyhow::bail!(
+                    "port {listen} is already in use and an instance is answering on it: another relama is running — use it (Web UI: http://{probe}/ui) instead of starting a second one"
+                );
+            }
+            let port = listen.rsplit(':').next().unwrap_or("");
+            anyhow::bail!(
+                "port {listen} is already in use but nothing answers on it: a stale process holds it — find the PID (Windows: netstat -ano | findstr :{port}) and kill it, or start with --listen on a free port (bind failed: {e})"
+            );
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     // Orphan sweep: when relama was hard-killed last time (console closed / taskkill /F), its
     // kill_on_drop never ran and leftover llama-server.exe processes still hold VRAM — the first
@@ -232,24 +265,14 @@ async fn run(args: Vec<String>) -> Result<()> {
     // -open: wait until the HTTP service is truly up (/ping returns pong) before opening the default browser
     if open_ui {
         let url = format!("http://{}/ui", listen.replace("0.0.0.0", "127.0.0.1"));
-        // probe address: 0.0.0.0 isn't routable; probe 127.0.0.1 instead
-        let probe = listen.rsplit_once(':').map(|(h, p)| {
-            let h = if h == "0.0.0.0" {
-                "127.0.0.1".to_string()
-            } else {
-                h.to_string()
-            };
-            format!("{h}:{p}")
-        });
+        let probe = probe_addr(&listen);
         tokio::spawn(async move {
-            if let Some(probe) = probe {
-                // probe every 500ms, wait at most 30s; a browser opened before the service is up just shows a blank page
-                for _ in 0..60 {
-                    if http_ping(&probe).await {
-                        break;
-                    }
-                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+            // probe every 500ms, wait at most 30s; a browser opened before the service is up just shows a blank page
+            for _ in 0..60 {
+                if http_ping(&probe).await {
+                    break;
                 }
+                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
             }
             #[cfg(windows)]
             let _ = std::process::Command::new("cmd")
@@ -266,6 +289,13 @@ async fn run(args: Vec<String>) -> Result<()> {
     let gpu_mgr = mgr.clone();
     tokio::spawn(async move {
         crate::manager::gpu_poll_loop(gpu_mgr).await;
+    });
+
+    // background: active-model health watchdog — probes the running backend's /health so a zombie
+    // left by sleep/resume is reaped and the next request reloads it (see health_watch_loop)
+    let hw_mgr = mgr.clone();
+    tokio::spawn(async move {
+        crate::manager::health_watch_loop(hw_mgr).await;
     });
 
     // background: idle TTL check

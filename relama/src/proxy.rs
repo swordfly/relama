@@ -103,33 +103,92 @@ pub async fn proxy_handler(State(st): State<AppState>, req: axum::extract::Reque
     };
     act.last_req.store(now_secs(), Ordering::Relaxed);
 
-    // build the upstream request
-    let base = format!("http://127.0.0.1:{}", act.port);
+    // build the upstream request; rebuilt per attempt so a retry can target the new port after a
+    // restart (the body is buffered, so resending it is safe)
     let raw_path = req_path(&parts);
-    let target = format!("{base}{raw_path}");
-
-    let mut builder = st.manager.http.request(parts.method, target);
-    for (name, value) in parts.headers.iter() {
-        if name == header::HOST
-            || name == header::CONNECTION
-            || name == header::TRANSFER_ENCODING
-            || name == header::CONTENT_LENGTH
-        {
-            continue; // the body may have been rewritten by filters; let reqwest recompute the length
+    let build_request = |port: u16| {
+        let mut builder = st.manager.http.request(
+            parts.method.clone(),
+            format!("http://127.0.0.1:{port}{raw_path}"),
+        );
+        for (name, value) in parts.headers.iter() {
+            if name == header::HOST
+                || name == header::CONNECTION
+                || name == header::TRANSFER_ENCODING
+                || name == header::CONTENT_LENGTH
+            {
+                continue; // the body may have been rewritten by filters; let reqwest recompute the length
+            }
+            builder = builder.header(name.clone(), value.clone());
         }
-        builder = builder.header(name.clone(), value.clone());
-    }
-    builder = builder.body(body_bytes);
+        builder.body(body_bytes.clone())
+    };
 
-    let upstream = match builder.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return err_json(
-                StatusCode::BAD_GATEWAY,
-                &format!("cannot connect to model {} ({})", act.id, e),
-            )
+    let mut target_port = act.port;
+    let mut retried = false;
+    let upstream = loop {
+        match build_request(target_port).send().await {
+            Ok(r) => break r,
+            Err(e) => {
+                if retried {
+                    return err_json(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("cannot connect to model {} ({})", act.id, e),
+                    );
+                }
+                retried = true;
+                // connect failed: the backend answers nothing. Treat it as dead even though its
+                // state may still say Running — the zombie case after sleep/resume (the process
+                // lives, its listener is gone). Force one restart, then retry once; the reload
+                // takes as long as a normal load and the client just waits.
+                crate::slog::err(format!(
+                    "[relama] cannot connect to model {} ({e}); restarting it",
+                    act.id
+                ));
+                match st.manager.restart(&act.id).await {
+                    Ok(()) => match st.manager.active_info() {
+                        Some(new_act) => target_port = new_act.port,
+                        None => {
+                            return err_json(
+                                StatusCode::BAD_GATEWAY,
+                                &format!(
+                                    "cannot connect to model {} ({e}); the restart left no active model",
+                                    act.id
+                                ),
+                            );
+                        }
+                    },
+                    Err(re) => {
+                        return err_json(
+                            StatusCode::BAD_GATEWAY,
+                            &format!(
+                                "cannot connect to model {} ({e}); restart failed: {re}",
+                                act.id
+                            ),
+                        );
+                    }
+                }
+            }
         }
     };
+
+    // zombie detection for the "HTTP alive but every completion 5xx" case (CUDA broken after
+    // resume): 3 in a row → reap the backend in the background so the next request starts it
+    // fresh; this response is streamed through as-is
+    if st
+        .manager
+        .note_response(&act.id, upstream.status().as_u16())
+    {
+        let m = st.manager.clone();
+        let id = act.id.clone();
+        tokio::spawn(async move {
+            m.reap_active(
+                &id,
+                "3 consecutive 5xx responses; marked failed, the next request will restart it",
+            )
+            .await;
+        });
+    }
 
     // stream the response body through (SSE critical path: send as received, no buffering)
     let mut resp_builder = Response::builder().status(upstream.status());

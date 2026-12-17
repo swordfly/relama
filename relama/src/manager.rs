@@ -165,6 +165,9 @@ pub struct Manager {
     pub cpu: Arc<RwLock<Option<CpuStats>>>,
     /// Path to relama.yaml: the smart-param measured feedback (relama-tuner.json) lives next to it
     config_path: String,
+    /// Consecutive 5xx responses from the current backend, keyed by model id — zombie detection
+    /// for "the HTTP server answers but every completion 500s" (CUDA broken after sleep/resume)
+    bad_responses: Mutex<(String, u32)>,
 }
 
 impl Manager {
@@ -184,6 +187,7 @@ impl Manager {
             gpu: Arc::new(RwLock::new(None)),
             cpu: Arc::new(RwLock::new(None)),
             config_path,
+            bad_responses: Mutex::new((String::new(), 0)),
         })
     }
 
@@ -538,6 +542,64 @@ impl Manager {
         Ok(())
     }
 
+    /// Force-restart a model even while it reports Running. The proxy calls this when forwarding
+    /// fails at the connect phase: a backend that answers nothing is treated as dead even though
+    /// its state still says Running — the zombie case after sleep/resume (the process lives, its
+    /// listener is gone). stop_inner kills the process tree, then start_locked loads it again.
+    pub async fn restart(&self, id: &str) -> Result<(), String> {
+        let _lock = self.switch_lock.lock().await;
+        let m = self.get(id).ok_or_else(|| format!("unknown model: {id}"))?;
+        self.stop_inner(&m).await;
+        self.start_locked(m).await
+    }
+
+    /// Mark a model failed and drop it from active without restarting — the next request starts it
+    /// fresh. The zombie detectors (health watchdog, 5xx strikes) use this so a sick backend stops
+    /// receiving traffic instead of failing every request.
+    pub async fn reap_active(&self, id: &str, reason: &str) {
+        let _lock = self.switch_lock.lock().await;
+        let still_active = self
+            .active
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.id == id)
+            .unwrap_or(false);
+        if !still_active {
+            return; // already replaced or stopped meanwhile; nothing to reap
+        }
+        let Some(m) = self.get(id) else { return };
+        self.stop_inner(&m).await;
+        *m.state.lock().unwrap() = ModelState::Failed;
+        *m.last_error.lock().unwrap() = Some(reason.to_string());
+        m.push_log(format!("[relama] {reason}"));
+    }
+
+    /// Record a forwarded response for zombie detection: 3 consecutive 5xx (503 excluded — it can
+    /// mean transient overload) marks the backend dead and returns true so the caller reaps it;
+    /// any other status resets the count. The response itself is passed through either way — the
+    /// reaped model is restarted by the next request.
+    pub fn note_response(&self, id: &str, status: u16) -> bool {
+        let mut g = self.bad_responses.lock().unwrap();
+        if status >= 500 && status != 503 {
+            if g.0 == id {
+                g.1 += 1;
+            } else {
+                g.0 = id.to_string();
+                g.1 = 1;
+            }
+            if g.1 >= 3 {
+                g.0.clear();
+                g.1 = 0;
+                return true;
+            }
+            return false;
+        }
+        g.0.clear();
+        g.1 = 0;
+        false
+    }
+
     /// Idle-TTL check (called periodically in the background).
     /// Per-model ttl takes priority: 0 = never unload, -1/absent = follow globalTTL.
     pub async fn tick_ttl(&self) {
@@ -667,6 +729,60 @@ impl Manager {
             ));
         }
         msg
+    }
+}
+
+/// Background: health watchdog for the active model. Even with no incoming request, its /health is
+/// probed every 10s, so a backend that survived sleep/resume as a zombie (process alive, listener
+/// dead or CUDA broken) is noticed proactively instead of failing every client request. After
+/// 3 consecutive failed probes the model is reaped (marked Failed, active cleared) and the next
+/// request starts it fresh. A passing probe, a model switch, or a non-Running state resets the
+/// strike count; Starting is left to start_locked's own health polling.
+pub async fn health_watch_loop(mgr: Arc<Manager>) {
+    const STRIKES: u32 = 3;
+    let mut strikes: u32 = 0;
+    let mut watched = String::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let Some(act) = mgr.active_info() else {
+            strikes = 0;
+            watched.clear();
+            continue;
+        };
+        if act.id != watched {
+            watched = act.id.clone();
+            strikes = 0;
+        }
+        let Some(m) = mgr.get(&act.id) else {
+            continue;
+        };
+        if m.get_state() != ModelState::Running {
+            strikes = 0;
+            continue;
+        }
+        let url = format!("http://127.0.0.1:{}/health", act.port);
+        let ok = match tokio::time::timeout(Duration::from_secs(5), mgr.http.get(&url).send()).await
+        {
+            Ok(Ok(resp)) => resp.status().is_success(),
+            _ => false,
+        };
+        if ok {
+            strikes = 0;
+            continue;
+        }
+        strikes += 1;
+        if strikes < STRIKES {
+            continue;
+        }
+        strikes = 0;
+        let reason = format!(
+            "health check failed {STRIKES} times in a row; marked failed, the next request will restart it"
+        );
+        crate::slog::err(format!(
+            "[relama] model {}: {reason} (zombie backend? — e.g. left over from sleep/resume)",
+            act.id
+        ));
+        mgr.reap_active(&act.id, &reason).await;
     }
 }
 
@@ -1055,4 +1171,52 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manager() -> Manager {
+        let cfg: Config = serde_yaml::from_str("models: {}\n").unwrap();
+        Manager::new(cfg, "test.yaml".to_string()).unwrap()
+    }
+
+    #[test]
+    fn note_response_reaps_after_three_consecutive_5xx() {
+        let m = test_manager();
+        assert!(!m.note_response("qwen4", 500));
+        assert!(!m.note_response("qwen4", 500));
+        assert!(
+            m.note_response("qwen4", 500),
+            "the third consecutive 5xx should reap"
+        );
+        assert!(!m.note_response("qwen4", 200), "a success resets the count");
+        assert!(!m.note_response("qwen4", 500));
+        assert!(!m.note_response("qwen4", 500));
+        assert!(m.note_response("qwen4", 500));
+    }
+
+    #[test]
+    fn note_response_switches_reset_the_count() {
+        let m = test_manager();
+        assert!(!m.note_response("qwen4", 500));
+        assert!(!m.note_response("qwen4", 500));
+        assert!(
+            !m.note_response("qwen36", 500),
+            "a different model restarts the count"
+        );
+        assert!(!m.note_response("qwen36", 500));
+        assert!(m.note_response("qwen36", 500));
+    }
+
+    #[test]
+    fn note_response_ignores_overload_and_client_errors() {
+        let m = test_manager();
+        // 503 can mean transient overload; 4xx are client errors — neither should reap the backend
+        for _ in 0..5 {
+            assert!(!m.note_response("qwen4", 503));
+            assert!(!m.note_response("qwen4", 400));
+        }
+    }
 }
