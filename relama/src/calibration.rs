@@ -69,11 +69,14 @@ pub struct Calibration {
 
 impl Calibration {
     /// Bidirectional-frontier proof: did this machine already run a config at least as
-    /// demanding as (ctx, ncmoe, ngl_pressure)? Returns the event time of one such proof.
+    /// VRAM-demanding as (ctx, ncmoe, ngl_pressure)? Returns the event time of one such proof.
+    /// Demand direction: higher ctx and higher ngl are heavier; ncmoe is INVERSE — a lower
+    /// ncmoe keeps more expert weights on the GPU (heavier), so the proof requires
+    /// ran_ncmoe ≤ ncmoe (a heavier ran config covers this lighter candidate).
     pub fn ran(&self, ctx: u64, ncmoe: u64, ngl: u64) -> Option<u64> {
         self.ran_events
             .iter()
-            .find(|(c, n, g, _)| *c >= ctx && *n >= ncmoe && *g >= ngl)
+            .find(|(c, n, g, _)| *c >= ctx && *n <= ncmoe && *g >= ngl)
             .map(|&(_, _, _, at)| at)
     }
 }
@@ -457,12 +460,14 @@ mod tests {
         let calib = calibrate(&cfgp, "m", "/m/x.gguf", &info(), &hw(16384));
         assert_eq!(calib.frontier.get(&14), Some(&96.6));
         assert_eq!(calib.frontier.get(&16), Some(&92.7));
-        // dominated on every dimension → proof
+        // dominated on every dimension → proof (ran ncmoe 14 ≤ 14 = at least as demanding)
         assert!(calib.ran(131072, 14, u64::MAX).is_some());
         assert!(calib.ran(65536, 14, 0).is_some());
-        // heavier demand → no proof
+        // a lighter candidate is covered by the heavier ran config (ran ncmoe 14 ≤ 15)
+        assert!(calib.ran(131072, 15, u64::MAX).is_some());
+        // heavier demand → no proof: ctx over the ran budget, or ncmoe below every ran value
         assert!(calib.ran(131073, 14, u64::MAX).is_none());
-        assert!(calib.ran(131072, 15, u64::MAX).is_none());
+        assert!(calib.ran(131072, 13, u64::MAX).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

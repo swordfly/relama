@@ -66,7 +66,13 @@ fn utc_now() -> String {
     )
 }
 
-fn civil_from_days(z0: i64) -> (i64, u32, u32) {
+/// UTC "2026-12-08" from unix seconds (date only; for archive-event timestamps)
+pub fn utc_date(secs: u64) -> String {
+    let (y, m, d) = civil_from_days((secs / 86400) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub fn civil_from_days(z0: i64) -> (i64, u32, u32) {
     let z = z0 + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;

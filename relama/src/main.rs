@@ -132,6 +132,9 @@ async fn run(args: Vec<String>) -> Result<()> {
                 }
             };
         }
+        Some(Command::Precheck { model, knobs }) => {
+            return tune::run_precheck(&config_path, &model, &knobs).await;
+        }
         None => {}
     }
 
@@ -429,6 +432,19 @@ enum Command {
         /// Model id (the key under models: in the yaml)
         model: String,
     },
+
+    /// Pre-flight feasibility check for a tune run (no side effects): reads the archive +
+    /// GGUF and prints what the search's VRAM pre-check would decide for every candidate
+    /// in the knob space. Nothing is spawned, no VRAM is touched — safe to run while the
+    /// model serves, and cheap enough to run before committing to a multi-hour tune.
+    Precheck {
+        /// Model id (the key under models: in the yaml)
+        model: String,
+
+        /// Explicit knob search space, repeatable (same syntax as tune: --tune ncmoe=16,18,20)
+        #[arg(long = "tune", value_name = "FLAG=VALUES")]
+        knobs: Vec<String>,
+    },
 }
 
 impl Cli {
@@ -612,6 +628,24 @@ mod tests {
         // rollback without a model id is a usage error
         let e = Cli::try_parse_from(["relama", "rollback"]).unwrap_err();
         assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn precheck_subcommand_parsed() {
+        let c = cli(&["precheck", "qwen4", "--tune", "ncmoe=16,18,20"]);
+        match c.command {
+            Some(Command::Precheck { model, knobs }) => {
+                assert_eq!(model, "qwen4");
+                assert_eq!(knobs, vec!["ncmoe=16,18,20".to_string()]);
+            }
+            _ => panic!("expected the Precheck subcommand"),
+        }
+        // knobs are optional (falls back to the cmd's neighbor values)
+        let c = cli(&["precheck", "qwen4"]);
+        match c.command {
+            Some(Command::Precheck { knobs, .. }) => assert!(knobs.is_empty()),
+            _ => panic!("expected the Precheck subcommand"),
+        }
     }
 
     #[test]

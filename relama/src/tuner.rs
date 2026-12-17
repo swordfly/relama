@@ -1634,7 +1634,7 @@ pub fn ngl_pressure(v: Option<&str>) -> u64 {
 /// current config in any direction cannot serve as proof):
 ///   - same model file (a different GGUF voids old measurements)
 ///   - historical ctx ≥ current ctx (at least as generous a KV budget)
-///   - historical ncmoe ≥ current ncmoe (more experts in RAM = lighter on the GPU)
+///   - historical ncmoe ≤ current ncmoe (fewer experts in RAM = heavier on the GPU)
 ///   - historical ngl ≥ current ngl (more layers on the GPU = heavier in VRAM)
 ///   - the record served at least one generation (served)
 pub fn proven_success<'a>(
@@ -1648,7 +1648,7 @@ pub fn proven_success<'a>(
         r.served
             && r.model == model_path
             && r.ctx.unwrap_or(0) >= cur_ctx.unwrap_or(4096)
-            && r.ncmoe >= cur_ncmoe
+            && r.ncmoe <= cur_ncmoe
             && ngl_pressure(r.ngl.as_deref()) >= ngl_pressure(cur_ngl)
     })
 }
@@ -1967,20 +1967,20 @@ mod tests {
     #[test]
     fn proven_direction_rules() {
         let h = vec![rec("x.gguf", Some(131072), 20, Some("all"), true)];
-        // historical GPU pressure ≥ current (ncmoe 20 ≥ 0, ngl all ≥ 99, ctx equal) → proof
-        assert!(proven_success(&h, "x.gguf", Some(131072), 0, Some("99")).is_some());
+        // history at least as demanding (ncmoe 20 ≤ 20, ngl all ≥ 99, ctx equal) → proof
+        assert!(proven_success(&h, "x.gguf", Some(131072), 20, Some("99")).is_some());
         // current ctx larger → historical KV budget tighter, not proof
-        assert!(proven_success(&h, "x.gguf", Some(262144), 0, Some("99")).is_none());
-        // current offloads more experts (GPU lighter than history) → proof
-        assert!(proven_success(&h, "x.gguf", Some(131072), 10, Some("99")).is_some());
-        // current offloads even more (GPU heavier than history) → not proof
-        assert!(proven_success(&h, "x.gguf", Some(131072), 30, Some("99")).is_none());
-        // historical layers fewer than current (GPU lighter than history) → proof; the reverse is not
+        assert!(proven_success(&h, "x.gguf", Some(262144), 20, Some("99")).is_none());
+        // current offloads fewer experts (ncmoe 10 < 20 → GPU heavier than history) → not proof
+        assert!(proven_success(&h, "x.gguf", Some(131072), 10, Some("99")).is_none());
+        // current offloads more experts (ncmoe 25 > 20 → GPU lighter than history) → proof
+        assert!(proven_success(&h, "x.gguf", Some(131072), 25, Some("99")).is_some());
+        // historical ngl above current (GPU heavier than history) → proof; the reverse is not
         let h2 = vec![rec("x.gguf", Some(131072), 0, Some("10"), true)];
         assert!(proven_success(&h2, "x.gguf", Some(131072), 0, Some("5")).is_some());
         assert!(proven_success(&h2, "x.gguf", Some(131072), 0, Some("20")).is_none());
         // different model file → void
-        assert!(proven_success(&h, "y.gguf", Some(131072), 0, Some("99")).is_none());
+        assert!(proven_success(&h, "y.gguf", Some(131072), 20, Some("99")).is_none());
     }
 
     /// MoE branch ③ (weights don't fit): a proven same-config record suppresses the critical -ncmoe suggestion
@@ -2010,8 +2010,9 @@ mod tests {
             .iter()
             .any(|s| s.flag == "ncmoe" && s.impact == "critical"));
 
-        // history: the same config ran successfully → suppressed
-        let hist = vec![rec("x.gguf", Some(131072), 20, Some("all"), true)];
+        // history: the same config ran successfully (ncmoe 0 = all experts on the GPU, same as
+        // the current config which has no -ncmoe) → suppressed
+        let hist = vec![rec("x.gguf", Some(131072), 0, Some("all"), true)];
         let (sug, est) = recommend_with(
             "t",
             &info,

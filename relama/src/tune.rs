@@ -1098,28 +1098,8 @@ impl Search {
     /// that ran an equally demanding config (ran-proof), or a predicted peak under
     /// the wall. The ran-proof overrides the prediction — measurement beats estimate.
     fn precheck_ok(&self, combo: &[(String, String)]) -> bool {
-        let pc = match self.precheck.as_ref() {
-            Some(pc) => pc,
-            None => return true,
-        };
-        let mut params = self.base_params.clone();
-        for (k, v) in combo {
-            params.insert(k.clone(), v.clone());
-        }
-        let ctx = match params.get("c").and_then(|v| v.parse::<u64>().ok()) {
-            Some(c) => c,
-            None => return true, // no ctx in the params → no prediction → pass through
-        };
-        let ncmoe = params
-            .get("ncmoe")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let ngl = tuner::ngl_pressure(params.get("ngl").map(String::as_str));
-        if pc.calib.ran(ctx, ncmoe, ngl).is_some() {
-            return true;
-        }
-        match calibration::predict_peak_mib(&pc.info, &params, &pc.calib) {
-            Some(peak) => peak + VRAM_WALL_MARGIN_MIB < pc.gpu_total,
+        match self.precheck.as_ref() {
+            Some(pc) => precheck_ok(pc, &self.base_params, combo),
             None => true,
         }
     }
@@ -1666,6 +1646,37 @@ async fn build_precheck(
     })
 }
 
+/// The pre-check decision for one candidate combo: no prediction possible → pass;
+/// an archive event that ran an equally demanding config (ran-proof) → pass,
+/// overriding the prediction; otherwise the predicted peak must stay under
+/// `gpu_total − margin`. Shared by [`Search::precheck_ok`] and `relama precheck`.
+fn precheck_ok(
+    pc: &Precheck,
+    base_params: &BTreeMap<String, String>,
+    combo: &[(String, String)],
+) -> bool {
+    let mut params = base_params.clone();
+    for (k, v) in combo {
+        params.insert(k.clone(), v.clone());
+    }
+    let ctx = match params.get("c").and_then(|v| v.parse::<u64>().ok()) {
+        Some(c) => c,
+        None => return true, // no ctx in the params → no prediction → pass through
+    };
+    let ncmoe = params
+        .get("ncmoe")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ngl = tuner::ngl_pressure(params.get("ngl").map(String::as_str));
+    if pc.calib.ran(ctx, ncmoe, ngl).is_some() {
+        return true;
+    }
+    match calibration::predict_peak_mib(&pc.info, &params, &pc.calib) {
+        Some(peak) => peak + VRAM_WALL_MARGIN_MIB < pc.gpu_total,
+        None => true,
+    }
+}
+
 // ───────────────────────── Main flow ─────────────────────────
 
 fn now_unix() -> u64 {
@@ -2093,6 +2104,138 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     Ok(())
 }
 
+// ───────────────────────── Pre-check verification (zero side effects) ─────────────────────────
+
+/// `relama precheck <model> [--tune flag=v1,v2 ...]`: verify the feasibility
+/// pre-check against real data without touching anything — no server spawn, no
+/// service stop, no VRAM write. Reads the archive (ran-proof + calibration),
+/// parses the GGUF, and probes the card; then prints the verdict for every
+/// candidate combo the tune search would consider. The ran-proof is reported
+/// separately from the prediction, so a wrong direction is visible: a candidate
+/// must show "ran-proof" only when the archive holds a config at least as
+/// VRAM-demanding (ran_ncmoe ≤ candidate ncmoe).
+pub async fn run_precheck(config_path: &str, model: &str, knobs_spec: &[String]) -> Result<()> {
+    let cfg = Config::load(config_path)?;
+    let cmd_raw = tuner::model_cmd(&cfg, model)?.to_string();
+    let model_path = tuner::extract_model_path(&cmd_raw)
+        .ok_or_else(|| anyhow!("cmd has no model file (-m); cannot precheck"))?;
+    let gpu_total = crate::manager::query_nvidia_smi()
+        .await
+        .and_then(|g| g.mem_total_mb);
+
+    println!("[relama precheck] model  : {} ({model_path})", model);
+    let Some(gpu_total) = gpu_total else {
+        println!("[relama precheck] gpu total: unknown (nvidia-smi unreachable) → pre-check inert, nothing to verify");
+        return Ok(());
+    };
+    println!("[relama precheck] gpu total: {gpu_total} MiB");
+
+    // Knob space: explicit --tune wins; otherwise the same auto candidates as tune
+    let (_, base_args) = prepare_tokens(&cmd_raw, 0)?;
+    let knobs = if knobs_spec.is_empty() {
+        let k = auto_knobs(&base_args);
+        if k.is_empty() {
+            bail!(
+                "no auto-searchable knobs in cmd.\n\
+                 Specify explicitly, e.g.: relama precheck <model> --tune ncmoe=14,16,18,20"
+            );
+        }
+        k
+    } else {
+        let mut ks: Vec<Knob> = Vec::new();
+        for spec in knobs_spec {
+            let k = parse_knob_spec(spec)?;
+            if !ks.iter().any(|x| x.name == k.name) {
+                ks.push(k);
+            }
+        }
+        ks.sort_by_key(|k| leverage_rank(&k.name));
+        ks
+    };
+    println!(
+        "[relama precheck] knobs  : {}",
+        knobs
+            .iter()
+            .map(|k| k.label())
+            .collect::<Vec<_>>()
+            .join("  ")
+    );
+
+    let pc = match build_precheck(config_path, model, &model_path, Some(gpu_total)).await {
+        Some(pc) => pc,
+        None => {
+            println!("[relama precheck] pre-check INERT (GGUF parse failed) — nothing to verify");
+            return Ok(());
+        }
+    };
+
+    // Calibration summary: what the prediction is built on
+    match pc.calib.overhead_mib {
+        Some(o) => println!(
+            "[relama precheck] calibration: overhead {o} MiB ±{} from {} samples; measured peak {}; headroom {}; redline={}",
+            pc.calib.overhead_spread_mib.unwrap_or(0),
+            pc.calib.samples,
+            pc.calib.measured_peak_mib.map_or_else(|| "—".into(), |p| format!("{p} MiB")),
+            pc.calib.headroom_mib.map_or_else(|| "—".into(), |h| format!("{h} MiB")),
+            pc.calib.redline,
+        ),
+        None => println!(
+            "[relama precheck] calibration: cold start ({} samples) → static overhead {} MiB",
+            pc.calib.samples, tuner::COMPUTE_MIB
+        ),
+    }
+
+    // Candidates: the baseline combo first, then every single-knob value (dedup).
+    // Single-knob granularity matches the ncmoe scan; descent combos build from these.
+    let base_params = archive::param_map(&cmd_raw);
+    let mut combos: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    if let Some(b) = baseline_combo(&knobs, &base_args) {
+        combos.push(("baseline (current cmd)".into(), b));
+    }
+    for k in &knobs {
+        for v in &k.choices {
+            let combo = vec![(k.name.clone(), v.clone())];
+            if combos.iter().all(|(_, c)| *c != combo) {
+                combos.push((format!("{}={}", k.name, v), combo));
+            }
+        }
+    }
+
+    let wall = gpu_total.saturating_sub(VRAM_WALL_MARGIN_MIB);
+    println!("\n[relama precheck] verdict per candidate (wall = gpu_total − {VRAM_WALL_MARGIN_MIB} MiB margin):");
+    for (label, combo) in &combos {
+        // Overlay combo values on the baseline params — the same overlay precheck_ok uses
+        let mut params = base_params.clone();
+        for (k, v) in combo {
+            params.insert(k.clone(), v.clone());
+        }
+        let ctx = params.get("c").and_then(|v| v.parse::<u64>().ok());
+        let ncmoe = params
+            .get("ncmoe")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let ngl = tuner::ngl_pressure(params.get("ngl").map(String::as_str));
+        let ran = ctx.and_then(|c| pc.calib.ran(c, ncmoe, ngl));
+        let predicted = calibration::predict_peak_mib(&pc.info, &params, &pc.calib);
+        let ok = precheck_ok(&pc, &base_params, combo);
+        let why = match (ran, predicted) {
+            (Some(at), _) => format!(
+                "ran-proof: archive ran a ≥-demanding config on {}",
+                crate::slog::utc_date(at)
+            ),
+            (None, Some(p)) if p + VRAM_WALL_MARGIN_MIB < gpu_total => {
+                format!("predicted {p} MiB < wall {wall} MiB")
+            }
+            (None, Some(p)) => {
+                format!("predicted {p} MiB ≥ wall {wall} MiB → tune would SKIP this candidate")
+            }
+            (None, None) => "no prediction (no -c) → pass through".to_string(),
+        };
+        println!("  {} {label:<24} {why}", if ok { "✓" } else { "✗" });
+    }
+    Ok(())
+}
+
 // ───────────────────────── Unit tests ─────────────────────────
 
 #[cfg(test)]
@@ -2508,12 +2651,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfgp = dir.join("relama.yaml");
         let cfg = cfgp.to_str().unwrap().to_string();
-        // The archive proves ctx=4096 / ncmoe=18 ran OK on an 8000 MiB card
+        // The archive proves ctx=4096 / ncmoe=4 ran OK on an 8000 MiB card (ncmoe=4 keeps
+        // more experts on the GPU than ncmoe=14/16 → heavier demand)
         archive::record(
             &cfg,
             archive::EventKind::Trial,
             "m",
-            "llama-server -m /x.gguf -c 4096 -ncmoe 18",
+            "llama-server -m /x.gguf -c 4096 -ncmoe 4",
             archive::Outcome::Ok,
             archive::Measured {
                 peak_vram_mib: Some(7000),
@@ -2533,14 +2677,16 @@ mod tests {
             vram_free_mb: Some(7000),
         };
         let calib = calibration::calibrate(&cfg, "m", "/x.gguf", &info(), &hw);
-        // Calibration sees ≥1 ran-proof (ctx=4096, ncmoe=18); overhead needs ≥3 samples → static
+        // Calibration sees ≥1 ran-proof (ctx=4096, ncmoe=4); overhead needs ≥3 samples → static
         assert!(calib.ran(4096, 14, 0).is_some());
+        assert!(calib.ran(4096, 2, 0).is_none());
         assert!(calib.ran(131072, 6, 0).is_none());
         let s = search_with_precheck(&cfg, 8000, calib);
-        // ncmoe=16 @ ctx=4096: predicted 6400+640+640=7680 < 8000−256 → pass by prediction
+        // ncmoe=16 @ ctx=4096: predicted 6400+640+640=7680 < 8000−256 → pass (prediction and
+        // ran-proof ncmoe 4 ≤ 16 both hold)
         assert!(s.precheck_ok(&[("ncmoe".to_string(), "16".to_string())]));
         // ncmoe=6 @ ctx=4096: predicted 7400+640+640=8680 over the wall, but the archive
-        // ran ncmoe=18 (less demand) → ran-proof overrides → pass
+        // ran ncmoe=4 (heavier demand) → ran-proof overrides → pass
         assert!(s.precheck_ok(&[("ncmoe".to_string(), "6".to_string())]));
         // ncmoe=6 @ ctx=131072: predicted 7400+20480+640=28520 over the wall, no proof
         // (ran-proof needs ctx ≥ 131072) → skip
