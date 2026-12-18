@@ -264,6 +264,9 @@ struct ProbeRow {
     /// First-token latency estimate: request wall time minus the server-side
     /// generation time (queue + prefill + overhead). None when no tokens were generated.
     ttft: Option<f64>,
+    /// Prompt tokens the row's metrics window counted — the sanity key for
+    /// [`filter_ptok_rows`]: contamination inflates it, a prefix-cache hit collapses it
+    ptok: u64,
 }
 
 /// Aggregated result of one probe round
@@ -274,9 +277,26 @@ struct Suite {
     /// First-token latency on the anchor row (long-32k, short-512 in quick mode);
     /// 0.0 = unavailable (treated as a neutral 1.0 ratio when scoring)
     ttft: f64,
+    /// Sample standard deviation of the scored decode values across reps
+    /// (0.0 when fewer than 2 reps — a single sample carries no spread)
+    decode_sd: f64,
+    /// Number of scored decode samples behind decode / decode_sd
+    decode_n: usize,
+    /// Probe rows dropped by the ptok sanity rule while this suite ran
+    ptok_dropped: usize,
 }
 
 impl Suite {
+    /// 95% confidence half-width of the decode mean: 1.96·σ/√n — the significance
+    /// rule the Python bench tool used to call non-overlapping CIs. 0.0 without samples.
+    fn decode_ci95(&self) -> f64 {
+        if self.decode_n == 0 {
+            0.0
+        } else {
+            1.96 * self.decode_sd / (self.decode_n as f64).sqrt()
+        }
+    }
+
     fn score(&self, base: &Suite, profile: Profile) -> f64 {
         let dr = self.decode / base.decode;
         let pr = if base.prefill > 0.0 {
@@ -381,22 +401,81 @@ async fn probe(
         } else {
             None
         },
+        ptok: ptok.max(0.0) as u64,
     })
+}
+
+/// Sample mean and sample standard deviation (n−1 denominator). sd = 0.0 when n < 2
+/// (a single sample carries no spread information); (0.0, 0.0) when empty.
+fn mean_sd(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    if values.len() < 2 {
+        return (mean, 0.0);
+    }
+    let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0);
+    (mean, var.sqrt())
+}
+
+/// Row-drop rule (ported from the Python cold-probe methodology): every probe of the
+/// same case carries a near-identical prompt-token count (the nonce head changes a
+/// few tokens at most), so a row whose ptok falls outside a 2× factor band around its
+/// case's median caught something else in the metrics window — a concurrent request
+/// (contamination inflates ptok) or a prefix-cache hit (ptok collapses). The median
+/// is robust to a minority of bad rows; with a single round per case there is no
+/// reference, so nothing is dropped. Returns the surviving rows (original order) and
+/// the dropped count.
+fn filter_ptok_rows(rows: &[(String, ProbeRow, bool)]) -> (Vec<(String, ProbeRow, bool)>, usize) {
+    let mut by_case: HashMap<&str, Vec<u64>> = HashMap::new();
+    for (name, row, _) in rows {
+        by_case.entry(name.as_str()).or_default().push(row.ptok);
+    }
+    let mut medians: HashMap<&str, f64> = HashMap::new();
+    for (name, pts) in &by_case {
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut s = pts.clone();
+        s.sort_unstable();
+        let m = if s.len() % 2 == 1 {
+            s[s.len() / 2] as f64
+        } else {
+            (s[s.len() / 2 - 1] + s[s.len() / 2]) as f64 / 2.0
+        };
+        medians.insert(name, m);
+    }
+    let mut kept = Vec::with_capacity(rows.len());
+    let mut dropped = 0usize;
+    for (name, row, scored) in rows {
+        let med = medians.get(name.as_str()).copied().unwrap_or(0.0);
+        let inside = med <= 0.0 || (row.ptok as f64 >= med / 2.0 && row.ptok as f64 <= med * 2.0);
+        if inside {
+            kept.push((name.clone(), *row, *scored));
+        } else {
+            dropped += 1;
+        }
+    }
+    (kept, dropped)
 }
 
 /// Run one probe suite. quick=true runs only warm-up + short-512 (one rep each); used for pruning.
 /// Full mode adds chat-8k (P5 realistic shape, ~8k-token prefill ≈ 2-3 min at the
 /// baseline's prefill rate — that cost lands on every scored pass).
+/// Rows whose ptok disagrees with its case's median by more than 2× are dropped
+/// before aggregation ([`filter_ptok_rows`]); the decode aggregate carries its
+/// sample sd and n for CI95 reporting.
 async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool) -> Result<Suite> {
     let cases = probe_cases();
     // Warm-up (unscored): mmap page faults and graph compilation on the first generation would pollute the measurements
     if let Some((_, msgs, mt, _)) = cases.first() {
         probe(http, base, msgs, *mt, 600).await?;
     }
-    let mut rows: Vec<(String, ProbeRow)> = Vec::new();
-    let mut scored_decode: Vec<f64> = Vec::new();
-    let mut long_prefill: Option<f64> = None;
-    let mut long_ttft: Option<f64> = None;
+    // Collect every row first (round-major order, as before); the ptok sanity pass
+    // then drops contaminated / cache-hit rows before anything is aggregated.
+    let mut collected: Vec<(String, ProbeRow, bool)> = Vec::new();
     let rounds = if quick { 1 } else { reps.max(1) };
     for _ in 0..rounds {
         for (name, msgs, max_tokens, scored) in &cases {
@@ -408,24 +487,32 @@ async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool)
             // chat-8k's ~8k-token prefill is ~20x cheaper → the default 600s is plenty.
             let tmo = if *name == "long-32k" { 1800 } else { 600 };
             let row = probe(http, base, msgs, *max_tokens, tmo).await?;
-            if let Some(d) = row.decode {
-                if *scored {
-                    scored_decode.push(d);
-                }
-                if *name == "long-32k" {
-                    long_prefill = row.prefill;
-                    long_ttft = row.ttft;
-                }
-                rows.push((name.clone(), row));
+            collected.push((name.clone(), row, *scored));
+        }
+    }
+    let (collected, dropped) = filter_ptok_rows(&collected);
+    let mut rows: Vec<(String, ProbeRow)> = Vec::new();
+    let mut scored_decode: Vec<f64> = Vec::new();
+    let mut long_prefill: Option<f64> = None;
+    let mut long_ttft: Option<f64> = None;
+    for (name, row, scored) in &collected {
+        if let Some(d) = row.decode {
+            if *scored {
+                scored_decode.push(d);
             }
+            if name == "long-32k" {
+                long_prefill = row.prefill;
+                long_ttft = row.ttft;
+            }
+            rows.push((name.clone(), *row));
         }
     }
     if scored_decode.is_empty() {
         bail!("all probes failed (no valid decode)");
     }
-    // Aggregate: decode = mean of the scored rows; prefill and ttft come from the anchor
-    // row — long-32k (quick mode approximates it with short-512)
-    let decode = scored_decode.iter().sum::<f64>() / scored_decode.len() as f64;
+    // Aggregate: decode = mean of the scored rows (with spread for CI95); prefill and
+    // ttft come from the anchor row — long-32k (quick mode approximates it with short-512)
+    let (decode, decode_sd) = mean_sd(&scored_decode);
     let (prefill, ttft) = if quick {
         let r = rows.iter().find(|(n, _)| n == "short-512").map(|(_, r)| r);
         (
@@ -439,6 +526,9 @@ async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool)
         decode,
         prefill,
         ttft,
+        decode_sd,
+        decode_n: scored_decode.len(),
+        ptok_dropped: dropped,
     })
 }
 
@@ -1307,6 +1397,12 @@ impl Search {
                     peak_mib,
                     t0.elapsed().as_secs_f64(),
                 );
+                if tr.suite.ptok_dropped > 0 {
+                    println!(
+                        "       (dropped {} probe rows: ptok outside 2x of its case median — contaminated window or cache hit)",
+                        tr.suite.ptok_dropped
+                    );
+                }
                 if gated {
                     let q = drift_q.unwrap_or(0.0);
                     println!(
@@ -1876,8 +1972,13 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         gpu_total,
         Some("baseline (scoring reference)"),
     );
+    let base_ci = if base.suite.decode_n >= 2 {
+        format!(" ±{:.1}", base.suite.decode_ci95())
+    } else {
+        String::new()
+    };
     println!(
-        "done ({:.0}s) decode={:.1} t/s  prefill={:.0} t/s  ttft={:.1}s  peak VRAM={} MiB\n",
+        "done ({:.0}s) decode={:.1}{base_ci} t/s  prefill={:.0} t/s  ttft={:.1}s  peak VRAM={} MiB\n",
         base.load_wall_secs, base.suite.decode, base.suite.prefill, base.suite.ttft, base.peak_mib
     );
 
@@ -2019,6 +2120,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "best": search.best.as_ref().map(|(s, c, tr)| serde_json::json!({
             "score": s, "params": c,
             "decode_tps": (tr.suite.decode * 10.0).round() / 10.0,
+            "decode_ci95": (tr.suite.decode_ci95() * 100.0).round() / 100.0,
             "prefill_tps": (tr.suite.prefill * 10.0).round() / 10.0,
             "ttft_secs": (tr.suite.ttft * 10.0).round() / 10.0,
             "draft_accept": tr.draft_accept,
@@ -2052,8 +2154,13 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     } else {
         1.0
     };
+    let best_ci = if best_tr.suite.decode_n >= 2 {
+        format!(" ±{:.1}", best_tr.suite.decode_ci95())
+    } else {
+        String::new()
+    };
     println!(
-        "best      : score={best_score:.3}  {}  decode {:.1} t/s ({:.2}x)  prefill {:.0} t/s ({:.2}x)  ttft {:.1}s ({:.2}x)  peak VRAM={} MiB",
+        "best      : score={best_score:.3}  {}  decode {:.1}{best_ci} t/s ({:.2}x)  prefill {:.0} t/s ({:.2}x)  ttft {:.1}s ({:.2}x)  peak VRAM={} MiB",
         best_combo.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(" "),
         best_tr.suite.decode,
         best_tr.suite.decode / base_decode,
@@ -2308,11 +2415,17 @@ mod tests {
             decode: 50.0,
             prefill: 2000.0,
             ttft: 40.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
         };
         let s = Suite {
             decode: 100.0,
             prefill: 1000.0,
             ttft: 20.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
         };
         // balanced (historical default, no ttft weight): 0.6 × (100/50) + 0.4 × (1000/2000) = 1.4
         assert!((s.score(&base, Profile::Balanced) - 1.4).abs() < 1e-9);
@@ -2330,11 +2443,17 @@ mod tests {
             decode: 50.0,
             prefill: 2000.0,
             ttft: 0.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
         };
         let s = Suite {
             decode: 100.0,
             prefill: 1000.0,
             ttft: 0.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
         };
         // both sides unmeasured → neutral 1.0: 0.5×1 + 0.5×2 = 1.5
         assert!((s.score(&base, Profile::Interactive) - 1.5).abs() < 1e-9);
@@ -2343,11 +2462,17 @@ mod tests {
             decode: 50.0,
             prefill: 2000.0,
             ttft: 40.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
         };
         let s2 = Suite {
             decode: 100.0,
             prefill: 1000.0,
             ttft: 0.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
         };
         assert!((s2.score(&base2, Profile::Interactive) - 1.5).abs() < 1e-9);
         // with both measured, lower TTFT scores higher: 0.5×(40/10) + 0.5×2 = 3.0
@@ -2355,8 +2480,98 @@ mod tests {
             decode: 100.0,
             prefill: 1000.0,
             ttft: 10.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
         };
         assert!((s3.score(&base2, Profile::Interactive) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mean_sd_and_ci95() {
+        let (m, sd) = mean_sd(&[2.0, 4.0, 4.0, 6.0]);
+        assert!((m - 4.0).abs() < 1e-9);
+        // var = (4+0+0+4)/3 = 8/3 → sd ≈ 1.632993
+        assert!((sd - (8.0f64 / 3.0).sqrt()).abs() < 1e-9);
+        // a single sample: mean only, no spread
+        let (m1, sd1) = mean_sd(&[5.0]);
+        assert!((m1 - 5.0).abs() < 1e-9);
+        assert_eq!(sd1, 0.0);
+        assert_eq!(mean_sd(&[]), (0.0, 0.0));
+        // CI95 = 1.96·σ/√n → 1.96×1/√4 = 0.98
+        let s = Suite {
+            decode: 10.0,
+            prefill: 0.0,
+            ttft: 0.0,
+            decode_sd: 1.0,
+            decode_n: 4,
+            ptok_dropped: 0,
+        };
+        assert!((s.decode_ci95() - 0.98).abs() < 1e-9);
+        // no samples → neutral 0.0, never a division by zero
+        let s0 = Suite {
+            decode: 0.0,
+            prefill: 0.0,
+            ttft: 0.0,
+            decode_sd: 0.0,
+            decode_n: 0,
+            ptok_dropped: 0,
+        };
+        assert_eq!(s0.decode_ci95(), 0.0);
+    }
+
+    #[test]
+    fn ptok_rows_outside_the_median_band_are_dropped() {
+        let mk = |name: &str, ptok: u64| {
+            (
+                name.to_string(),
+                ProbeRow {
+                    decode: Some(50.0),
+                    prefill: Some(1000.0),
+                    ttft: Some(1.0),
+                    ptok,
+                },
+                true,
+            )
+        };
+        // contamination: one row 22x the median → dropped, the two clean rows stay
+        let rows = vec![
+            mk("long-32k", 2915),
+            mk("long-32k", 64095),
+            mk("long-32k", 2915),
+        ];
+        let (kept, dropped) = filter_ptok_rows(&rows);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|(_, r, _)| r.ptok == 2915));
+        // prefix-cache collapse → dropped
+        let rows = vec![mk("short-512", 48), mk("short-512", 4), mk("short-512", 48)];
+        let (kept, dropped) = filter_ptok_rows(&rows);
+        assert_eq!((kept.len(), dropped), (2, 1));
+        // nonce jitter (±2 tokens) stays inside the band
+        let rows = vec![mk("c", 2913), mk("c", 2915), mk("c", 2917)];
+        let (kept, dropped) = filter_ptok_rows(&rows);
+        assert_eq!((kept.len(), dropped), (3, 0));
+        // one round per case: no reference → nothing is dropped (quick mode)
+        let rows = vec![mk("c", 4)];
+        let (kept, dropped) = filter_ptok_rows(&rows);
+        assert_eq!((kept.len(), dropped), (1, 0));
+        // median 0 (metrics missing) → the rule stands down
+        let rows = vec![mk("c", 0), mk("c", 0)];
+        let (kept, dropped) = filter_ptok_rows(&rows);
+        assert_eq!((kept.len(), dropped), (2, 0));
+        // cases are independent: a contaminated case does not touch a clean one
+        let rows = vec![
+            mk("a", 100),
+            mk("b", 100),
+            mk("b", 9999),
+            mk("a", 100),
+            mk("b", 100),
+        ];
+        let (kept, dropped) = filter_ptok_rows(&rows);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.iter().filter(|(n, _, _)| n == "a").count(), 2);
+        assert_eq!(kept.iter().filter(|(n, _, _)| n == "b").count(), 2);
     }
 
     #[test]
@@ -2619,6 +2834,9 @@ mod tests {
                 decode: 90.0,
                 prefill: 1000.0,
                 ttft: 100.0,
+                decode_sd: 0.0,
+                decode_n: 0,
+                ptok_dropped: 0,
             },
             profile: Profile::Balanced,
             gpu_total: Some(gpu_total),
