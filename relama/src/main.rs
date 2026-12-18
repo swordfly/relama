@@ -107,6 +107,9 @@ async fn run(args: Vec<String>) -> Result<()> {
             port_start,
             force,
             profile,
+            suite,
+            cold,
+            ci_target,
         }) => {
             return tune::run_tune(
                 &config_path,
@@ -119,6 +122,9 @@ async fn run(args: Vec<String>) -> Result<()> {
                     port_start,
                     force,
                     profile,
+                    suite,
+                    cold,
+                    ci_target,
                 },
             )
             .await;
@@ -454,6 +460,21 @@ enum Command {
         /// (default: the model's yaml `profile`, else balanced)
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
+
+        /// Probe-suite config JSON (default: the built-in coding-agent suite;
+        /// schema: doc/tune-suite-config.md)
+        #[arg(long, value_name = "PATH")]
+        suite: Option<String>,
+
+        /// Probe the server's very first generation (before warm-up) as the
+        /// prefill/ttft anchor — measures cold-start cost, not the warm steady state
+        #[arg(long)]
+        cold: bool,
+
+        /// Adaptive reps: keep adding rounds until the pooled decode CI95 is within
+        /// this relative target (default 0 = fixed --reps; e.g. 0.05 = ±5% CI)
+        #[arg(long = "ci-target", value_name = "RATIO", default_value_t = 0.0)]
+        ci_target: f64,
     },
 
     /// Restore a model's launch command to what it was before the last tuner apply
@@ -603,6 +624,11 @@ mod tests {
             "--force",
             "--profile",
             "interactive",
+            "--suite",
+            "suite.json",
+            "--cold",
+            "--ci-target",
+            "0.05",
         ]);
         match c.command {
             Some(Command::Tune {
@@ -614,6 +640,9 @@ mod tests {
                 port_start,
                 force,
                 profile,
+                suite,
+                cold,
+                ci_target,
             }) => {
                 assert_eq!(model, "qwen3");
                 assert_eq!((trials, reps), (5, 1));
@@ -621,6 +650,9 @@ mod tests {
                 assert!(apply && force);
                 assert_eq!(port_start, 19000);
                 assert_eq!(profile.as_deref(), Some("interactive"));
+                assert_eq!(suite.as_deref(), Some("suite.json"));
+                assert!(cold);
+                assert!((ci_target - 0.05).abs() < 1e-12);
             }
             _ => panic!("expected the Tune subcommand"),
         }
@@ -635,12 +667,17 @@ mod tests {
                 port_start,
                 force,
                 profile,
+                suite,
+                cold,
+                ci_target,
                 ..
             }) => {
                 assert_eq!((trials, reps), (12, 2));
                 assert!(knobs.is_empty() && !apply && !force);
                 assert_eq!(port_start, 18081);
                 assert!(profile.is_none());
+                assert!(suite.is_none() && !cold);
+                assert_eq!(ci_target, 0.0);
             }
             _ => panic!("expected the Tune subcommand"),
         }

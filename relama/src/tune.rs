@@ -10,13 +10,16 @@
 //! relama.yaml (takes effect via hot reload).
 //!
 //! Scoring basis (comparable across tools):
-//!   score = Σ weight × ratio vs baseline (baseline = 1.0); weights per Profile::weights
+//!   score = Σ weight × ratio vs baseline (baseline = 1.0); weights come from the
+//!   Profile, or from a suite config's "weights" ([`SuiteConfig`] via --suite) —
+//!   both go through [`Weights::normalized`], so they always sum to 1.0.
 //!   decode = mean decode speed of the scored probes (short-512/short-1024/long-32k)
-//!   prefill = prefill speed of the long-32k probe
+//!   prefill = prefill speed of the prefill-anchor case (long-32k by default; the
+//!   cold first-request probe when --cold)
 //!   ttft = wall time of the anchor probe minus the server-side generation time
-//!          (queue + prefill + overhead), anchored on the same row as prefill:
-//!   long-32k in full mode, short-512 in quick mode. Only the interactive profile
-//!   weights it (§3.4 of the redesign: interactive score = TTFT + decode).
+//!          (queue + prefill + overhead), anchored on the same row as prefill.
+//!   Only the interactive profile weights it (§3.4 of the redesign: interactive
+//!   score = TTFT + decode).
 //!
 //! Search algorithm (P3): structure-aware search, not random draws.
 //! ① Warm start — when the archive holds this model's past trials, the best one
@@ -34,9 +37,16 @@
 //! is skipped without a ~20s load + probe round, unless the archive proves an
 //! equally demanding config already ran here.
 //! The first FULL_WARMUP_TRIALS rounds run the full probe suite to establish a
-//! trusted best; later candidates first run a "quick probe" (warm-up + short-512,
-//! one rep) and are dropped outright when the decode ratio falls below
-//! PRUNE_RATIO, saving the long-context probe time.
+//! trusted best; later candidates first run a quick gate (warm-up + the quick-anchor
+//! case, sampled up to QUICK_GATE_MAX_REPS times) and are dropped only when the
+//! decode is decisively below PRUNE_RATIO — its CI95 upper bound under the line —
+//! so noise alone never kills a candidate (a borderline one pays for the full
+//! suite instead), saving the long-context probe time for clear losers.
+//! Case order zig-zags across probe rounds (forward / reversed alternating), so a
+//! monotonic drift gradient (thermal soak) cancels in the mean instead of loading
+//! onto whichever cases run late; with --ci-target, rounds continue past --reps
+//! until the relative decode CI95 reaches the target (extra rounds hit the prefix
+//! cache, so they are cheap).
 //!
 //! Failure handling: load timeout / early process exit / probe error → the
 //! candidate scores 0.01 and the search continues; when nvidia-smi is
@@ -62,6 +72,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -82,6 +93,15 @@ pub struct TuneArgs {
     pub force: bool,
     /// --profile: workload profile for scoring; overrides the yaml model profile
     pub profile: Option<String>,
+    /// --suite: path to a JSON suite config (custom probe cases + scoring weights);
+    /// absent = the built-in coding-agent suite
+    pub suite: Option<String>,
+    /// --cold: score prefill/TTFT from the cold first-request probe (the server's
+    /// very first generation after start, before warm-up)
+    pub cold: bool,
+    /// --ci-target: adaptive-rounds target for the relative decode CI95 (0.0 = off,
+    /// fixed --reps rounds as before)
+    pub ci_target: f64,
 }
 
 /// Workload profile (P5): which half of the score curve matters for this model's
@@ -132,6 +152,46 @@ impl Profile {
     }
 }
 
+/// Normalized scoring weights (ttft, decode, prefill). The sum-to-1.0 guarantee
+/// lives here and nowhere else: [`Weights::normalized`] divides by the sum and
+/// rejects negative / non-finite / zero-sum input, so neither a profile nor a
+/// suite config's "weights" can silently skew every score.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weights {
+    pub ttft: f64,
+    pub decode: f64,
+    pub prefill: f64,
+}
+
+impl Weights {
+    /// Divide by the sum; reject inputs that would produce a meaningless weight
+    /// vector (hard error, same posture as [`Profile::parse`] — a typo must not
+    /// silently change every score).
+    pub fn normalized(ttft: f64, decode: f64, prefill: f64) -> Result<Weights> {
+        for (name, w) in [("ttft", ttft), ("decode", decode), ("prefill", prefill)] {
+            if !w.is_finite() || w < 0.0 {
+                bail!("weight {name}={w} is not a finite non-negative number");
+            }
+        }
+        let sum = ttft + decode + prefill;
+        if sum <= 0.0 {
+            bail!("weights sum to zero — nothing would be scored");
+        }
+        Ok(Weights {
+            ttft: ttft / sum,
+            decode: decode / sum,
+            prefill: prefill / sum,
+        })
+    }
+
+    /// Built-in profile weights (already sum to 1.0, but routed through
+    /// `normalized` so the guarantee has a single home).
+    pub fn from_profile(p: Profile) -> Weights {
+        let (t, d, pr) = p.weights();
+        Weights::normalized(t, d, pr).expect("built-in profile weights must normalize")
+    }
+}
+
 /// Quick-probe pruning line: decode ratio below this → dropped outright (after the baseline is set)
 const PRUNE_RATIO: f64 = 0.85;
 /// No pruning for the first N rounds; full probes establish a trustworthy best
@@ -146,8 +206,17 @@ const BASE_WARMUP_GAP: Duration = Duration::from_secs(15);
 const VRAM_WALL_MARGIN_MIB: u64 = 256;
 /// Line count of the log ring buffer (its tail is printed on failure to aid diagnosis)
 const LOG_TAIL_CAP: usize = 200;
+/// Quick-gate probe cap: the pruning path samples the quick-anchor case at most
+/// this many times, stopping early once the verdict is decided (decisively below
+/// the line → prune; point estimate already at/above it → survive).
+const QUICK_GATE_MAX_REPS: usize = 3;
+/// Extra probe rounds allowed beyond --reps when --ci-target is set. Extra rounds
+/// are cheap: identical prompts hit the prefix cache (decode-only, no re-prefill).
+const MAX_EXTRA_ROUNDS: usize = 3;
+/// Filler-record count of the --cold probe case (same scale as long-32k).
+const COLD_FILLER_RECORDS: u32 = 1200;
 
-// ───────────────────────── Fixed probes ─────────────────────────
+// ───────────────────────── Probe suite config ─────────────────────────
 
 /// One chat message (role, content) — the probe input format since P5 generalized
 /// probes from a single prompt to multi-turn message lists
@@ -157,16 +226,24 @@ const CODE_PROMPT: &str =
     "Write a Python function `merge_intervals(list[list[int]]) -> list[list[int]]` \
 that sorts and merges overlapping intervals, with type hints and 3 pytest cases. Return code only.";
 
-/// Long-context probe prompt: the nonce goes first; llama.cpp only reuses the
-/// longest common prefix, so changing the head guarantees a full prefill every time.
-fn long_prompt() -> String {
+/// Per-run nonce (hex): differs from past runs so llama.cpp's prefix cache cannot
+/// serve a stale hit — it only reuses the longest common prefix, so a changed head
+/// guarantees a full prefill. All cases of one suite run share the nonce (their
+/// bodies differ anyway).
+fn run_nonce() -> String {
     let nonce: u64 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0)
         ^ std::process::id() as u64;
-    let mut s = format!("[probe-nonce {nonce:x}] The log below is unrelated to the question; context padding only.\n\n");
-    for i in 0..1200 {
+    format!("{nonce:x}")
+}
+
+/// Long-context prompt shape: nonce head + `records` filler log lines + the
+/// question as the closing user content. Filler text is fixed; `records` sets the scale.
+fn build_long(records: u32, question: &str, nonce: &str) -> Vec<Msg> {
+    let mut s = format!("[probe-nonce {nonce}] The log below is unrelated to the question; context padding only.\n\n");
+    for i in 0..records {
         s.push_str(&format!(
             "Record {i}: the workstation scheduler moved job {i} to node {} \
 after retry {} with latency {} ms and status pending.\n",
@@ -175,8 +252,8 @@ after retry {} with latency {} ms and status pending.\n",
             i % 97
         ));
     }
-    s.push_str(CODE_PROMPT);
-    s
+    s.push_str(question);
+    vec![("user".to_string(), s)]
 }
 
 /// Tool definitions for the realistic-shape probe (P5): a coding agent's system
@@ -187,74 +264,374 @@ const CHAT_TOOLS: &str = r#"Available tools (JSON):
 {"name":"run_bash","description":"Run a shell command and return stdout and stderr","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}},
 {"name":"search","description":"Search the workspace for a regex pattern and list matching files","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"]}}]"#;
 
-/// Realistic-shape probe messages (P5): what a coding agent actually sends — a long
-/// system prompt (~8k tokens: instructions + tool definitions + past tool turns)
-/// plus a multi-turn exchange ending in a question. Nonce first (prefix-cache
-/// defense, same as long_prompt); max_tokens is small because the point is the
-/// prompt shape/scale real workloads stress, not generation length.
-fn chat_prompt() -> Vec<Msg> {
-    let nonce: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0)
-        ^ std::process::id() as u64;
-    let mut system = format!(
-        "[probe-nonce {nonce:x}] You are a coding assistant working in a repository. \
+/// Built-in chat system prompt template with the `{nonce}` placeholder.
+/// CHAT_TOOLS' JSON braces are untouched by the substitution because it is a
+/// literal `.replace()`, not `format!` — the placeholder can never collide with
+/// JSON structure.
+fn builtin_chat_system() -> String {
+    format!(
+        "[probe-nonce {{nonce}}] You are a coding assistant working in a repository. \
 You can call the tools below; when done, answer the user's question directly.\n\n{CHAT_TOOLS}\n\n\
 Your past tool turns this session (context only, unrelated to the question):\n"
-    );
-    for i in 0..340 {
+    )
+}
+
+/// Multi-turn chat shape (P5): what a coding agent actually sends — system prompt +
+/// `turns` filler tool-turn lines + the trailing messages. The system prompt's
+/// `{nonce}` placeholder is substituted; max_tokens stays small because the point
+/// is the prompt shape/scale real workloads stress, not generation length.
+fn build_chat(system: &str, turns: u32, messages: &[ChatMsg], nonce: &str) -> Vec<Msg> {
+    let mut system = system.replace("{nonce}", nonce);
+    for i in 0..turns {
         system.push_str(&format!(
             "Turn {i}: read_file path=src/mod{i}.rs  run_bash command=\"cargo test mod{i}\"  result=ok ({i} assertions passed)\n"
         ));
     }
-    vec![
-        ("system".to_string(), system),
-        (
-            "user".to_string(),
-            "The tests in src/mod7.rs are failing after the refactor.".to_string(),
-        ),
-        (
-            "assistant".to_string(),
-            "I'll look at the failing module first.".to_string(),
-        ),
-        (
-            "user".to_string(),
-            "Run the failing tests and suggest the minimal fix. Answer in one short paragraph."
-                .to_string(),
-        ),
-    ]
+    let mut msgs = vec![("system".to_string(), system)];
+    for m in messages {
+        msgs.push((m.role.clone(), m.content.clone()));
+    }
+    msgs
 }
 
-/// Probe cases: (name, chat messages, max_tokens, scored)
-fn probe_cases() -> Vec<(String, Vec<Msg>, u32, bool)> {
-    vec![
-        (
-            "warmup".to_string(),
-            vec![("user".to_string(), CODE_PROMPT.to_string())],
-            64,
-            false,
-        ),
-        (
-            "short-512".to_string(),
-            vec![("user".to_string(), CODE_PROMPT.to_string())],
-            512,
-            true,
-        ),
-        (
-            "short-1024".to_string(),
-            vec![("user".to_string(), CODE_PROMPT.to_string())],
-            1024,
-            true,
-        ),
-        (
-            "long-32k".to_string(),
-            vec![("user".to_string(), long_prompt())],
-            256,
-            true,
-        ),
-        ("chat-8k".to_string(), chat_prompt(), 64, true),
-    ]
+fn build_single(prompt: &str, nonce: &str) -> Vec<Msg> {
+    vec![("user".to_string(), prompt.replace("{nonce}", nonce))]
+}
+
+/// How a case's prompt is built. Every form carries a per-run nonce head
+/// (prefix-cache defense, see [`run_nonce`]).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum CasePrompt {
+    /// Single user message; the literal `{nonce}` placeholder is substituted
+    Single { prompt: String },
+    /// Long-context shape: nonce head + `records` filler log lines + `question`
+    Long { records: u32, question: String },
+    /// Multi-turn chat shape: `system` (with `{nonce}` placeholder) + `turns`
+    /// filler tool-turn lines appended to it + the trailing `messages`
+    Chat {
+        system: String,
+        turns: u32,
+        messages: Vec<ChatMsg>,
+    },
+}
+
+/// One chat message in a [`CasePrompt::Chat`] case
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ChatMsg {
+    pub role: String,
+    pub content: String,
+}
+
+/// One probe case in a [`SuiteConfig`]; the defaults keep hand-written configs small
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct CaseSpec {
+    /// Case name — the ptok sanity rule groups rows by it, so names must be unique
+    pub name: String,
+    pub prompt: CasePrompt,
+    /// Generation cap for the probe request
+    #[serde(default = "case_defaults::max_tokens")]
+    pub max_tokens: u32,
+    /// Whether this case's decode feeds the scored decode aggregate
+    #[serde(default = "case_defaults::scored")]
+    pub scored: bool,
+    /// Per-probe timeout in seconds (a 32k-class prefill needs ~1800)
+    #[serde(default = "case_defaults::timeout")]
+    pub timeout: u64,
+    /// Run once before the scored rounds, unscored (mmap/page-fault warm-up)
+    #[serde(default)]
+    pub warmup: bool,
+    /// Case whose row supplies prefill + ttft for scoring. Default: the first
+    /// scored non-warmup case. At most one may claim it.
+    #[serde(default)]
+    pub prefill_anchor: bool,
+    /// Case the quick pruning gate samples. Default: the first scored non-warmup
+    /// case. At most one may claim it.
+    #[serde(default)]
+    pub quick_anchor: bool,
+}
+
+mod case_defaults {
+    pub fn max_tokens() -> u32 {
+        256
+    }
+    pub fn scored() -> bool {
+        true
+    }
+    pub fn timeout() -> u64 {
+        600
+    }
+}
+
+/// The probe suite definition: which cases to run, and optionally custom scoring
+/// weights. Built-in default = the coding-agent suite ([`SuiteConfig::builtin`]);
+/// `--suite <path>` loads a JSON file so a deployment can reshape the workload
+/// without a rebuild.
+///
+/// ```json
+/// {
+///   "weights": [0.5, 0.3, 0.2],
+///   "cases": [
+///     { "name": "warmup", "prompt": { "kind": "single", "prompt": "hi" },
+///       "max_tokens": 64, "scored": false, "warmup": true },
+///     { "name": "code", "prompt": { "kind": "single", "prompt": "Write a function…" },
+///       "max_tokens": 512, "quick_anchor": true },
+///     { "name": "ctx-16k", "prompt": { "kind": "long", "records": 600,
+///       "question": "Summarize the log." }, "max_tokens": 256,
+///       "timeout": 1800, "prefill_anchor": true }
+///   ]
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct SuiteConfig {
+    /// Custom scoring weights [ttft, decode, prefill], normalized to sum 1.0.
+    /// Absent = the run's profile weights apply.
+    #[serde(default)]
+    pub weights: Option<[f64; 3]>,
+    /// Probe cases. Absent or empty = the built-in suite.
+    #[serde(default)]
+    pub cases: Vec<CaseSpec>,
+}
+
+/// A case with its prompt materialized (nonce substituted) — one suite run
+pub struct PreparedCase {
+    pub name: String,
+    pub msgs: Vec<(String, String)>,
+    pub max_tokens: u32,
+    pub timeout: u64,
+    pub scored: bool,
+    pub warmup: bool,
+    pub prefill_anchor: bool,
+    pub quick_anchor: bool,
+}
+
+/// One suite run's materialized cases plus the optional cold probe case
+pub struct Materialized {
+    pub cases: Vec<PreparedCase>,
+    /// The built-in long-context case probed first (before warm-up), when the run
+    /// asked for cold mode: the server's first generation carries the cold-start
+    /// effects (--cold). Its prefill + ttft become the scoring anchor.
+    pub cold: Option<PreparedCase>,
+}
+
+impl SuiteConfig {
+    /// The built-in coding-agent suite (the historical fixed probes, byte-identical
+    /// prompts: warmup, short-512, short-1024, long-32k, chat-8k).
+    pub fn builtin() -> SuiteConfig {
+        SuiteConfig {
+            weights: None,
+            cases: vec![
+                CaseSpec {
+                    name: "warmup".to_string(),
+                    prompt: CasePrompt::Single {
+                        prompt: CODE_PROMPT.to_string(),
+                    },
+                    max_tokens: 64,
+                    scored: false,
+                    timeout: 600,
+                    warmup: true,
+                    prefill_anchor: false,
+                    quick_anchor: false,
+                },
+                CaseSpec {
+                    name: "short-512".to_string(),
+                    prompt: CasePrompt::Single {
+                        prompt: CODE_PROMPT.to_string(),
+                    },
+                    max_tokens: 512,
+                    scored: true,
+                    timeout: 600,
+                    warmup: false,
+                    prefill_anchor: false,
+                    quick_anchor: true,
+                },
+                CaseSpec {
+                    name: "short-1024".to_string(),
+                    prompt: CasePrompt::Single {
+                        prompt: CODE_PROMPT.to_string(),
+                    },
+                    max_tokens: 1024,
+                    scored: true,
+                    timeout: 600,
+                    warmup: false,
+                    prefill_anchor: false,
+                    quick_anchor: false,
+                },
+                CaseSpec {
+                    name: "long-32k".to_string(),
+                    prompt: CasePrompt::Long {
+                        records: 1200,
+                        question: CODE_PROMPT.to_string(),
+                    },
+                    max_tokens: 256,
+                    scored: true,
+                    // ~40k-token prefill at ~50-70 t/s under the ncmoe baseline takes
+                    // 600-830s, and thermal throttling makes it slower — 1800s leaves
+                    // a 2-3x margin; chat-8k's ~8k-token prefill is ~20x cheaper.
+                    timeout: 1800,
+                    warmup: false,
+                    prefill_anchor: true,
+                    quick_anchor: false,
+                },
+                CaseSpec {
+                    name: "chat-8k".to_string(),
+                    prompt: CasePrompt::Chat {
+                        system: builtin_chat_system(),
+                        turns: 340,
+                        messages: vec![
+                            ChatMsg {
+                                role: "user".to_string(),
+                                content: "The tests in src/mod7.rs are failing after the refactor."
+                                    .to_string(),
+                            },
+                            ChatMsg {
+                                role: "assistant".to_string(),
+                                content: "I'll look at the failing module first.".to_string(),
+                            },
+                            ChatMsg {
+                                role: "user".to_string(),
+                                content: "Run the failing tests and suggest the minimal fix. \
+Answer in one short paragraph."
+                                    .to_string(),
+                            },
+                        ],
+                    },
+                    max_tokens: 64,
+                    scored: true,
+                    timeout: 600,
+                    warmup: false,
+                    prefill_anchor: false,
+                    quick_anchor: false,
+                },
+            ],
+        }
+    }
+
+    pub fn load(path: &str) -> Result<SuiteConfig> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read suite config '{path}'"))?;
+        serde_json::from_str(&text).with_context(|| {
+            format!("suite config '{path}' is not valid JSON (schema: doc/tune-suite-config.md)")
+        })
+    }
+
+    /// The configured cases, or the built-in suite when none are given
+    fn cases_or_builtin(&self) -> Vec<CaseSpec> {
+        if self.cases.is_empty() {
+            SuiteConfig::builtin().cases
+        } else {
+            self.cases.clone()
+        }
+    }
+
+    /// Case count of the effective suite (built-in when none are configured)
+    pub fn case_count(&self) -> usize {
+        self.cases_or_builtin().len()
+    }
+
+    /// Scoring weights: the config's "weights" (normalized) when present, else the
+    /// profile's built-in weights.
+    pub fn effective_weights(&self, profile: Profile) -> Result<Weights> {
+        match self.weights {
+            Some([t, d, p]) => Weights::normalized(t, d, p).with_context(|| {
+                format!(
+                    "suite config weights [{t}, {d}, {p}] — expected [ttft, decode, prefill], non-negative, sum > 0"
+                )
+            }),
+            None => Ok(Weights::from_profile(profile)),
+        }
+    }
+
+    /// Structural validation — run before any measurement so a broken config fails
+    /// fast instead of after an hour of baseline runs.
+    pub fn validate(&self) -> Result<()> {
+        let cases = self.cases_or_builtin();
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for c in &cases {
+            if !names.insert(c.name.as_str()) {
+                bail!("suite config: duplicate case name '{}'", c.name);
+            }
+            if c.warmup && (c.prefill_anchor || c.quick_anchor) {
+                bail!(
+                    "suite config: warm-up case '{}' cannot be an anchor",
+                    c.name
+                );
+            }
+            if let CasePrompt::Chat { messages, .. } = &c.prompt {
+                if messages.is_empty() {
+                    bail!("suite config: chat case '{}' has no messages", c.name);
+                }
+            }
+        }
+        if cases.iter().filter(|c| c.prefill_anchor).count() > 1 {
+            bail!("suite config: more than one case claims prefill_anchor");
+        }
+        if cases.iter().filter(|c| c.quick_anchor).count() > 1 {
+            bail!("suite config: more than one case claims quick_anchor");
+        }
+        if cases.iter().all(|c| !c.scored || c.warmup) {
+            bail!("suite config: no scored non-warm-up case — nothing would be measured");
+        }
+        Ok(())
+    }
+
+    /// Materialize the suite for one run: substitute the nonce, resolve anchor
+    /// defaults, and optionally append the built-in cold probe case (`with_cold`).
+    pub fn materialize(&self, with_cold: bool) -> Result<Materialized> {
+        self.validate()?;
+        let cases = self.cases_or_builtin();
+        let nonce = run_nonce();
+        let mut prepared: Vec<PreparedCase> = Vec::with_capacity(cases.len());
+        for c in &cases {
+            let msgs = match &c.prompt {
+                CasePrompt::Single { prompt } => build_single(prompt, &nonce),
+                CasePrompt::Long { records, question } => build_long(*records, question, &nonce),
+                CasePrompt::Chat {
+                    system,
+                    turns,
+                    messages,
+                } => build_chat(system, *turns, messages, &nonce),
+            };
+            prepared.push(PreparedCase {
+                name: c.name.clone(),
+                msgs,
+                max_tokens: c.max_tokens,
+                timeout: c.timeout,
+                scored: c.scored,
+                warmup: c.warmup,
+                prefill_anchor: c.prefill_anchor,
+                quick_anchor: c.quick_anchor,
+            });
+        }
+        // Anchor defaults: the first scored non-warm-up case serves both roles when
+        // the config claims none (the built-in suite claims them explicitly).
+        if let Some(i) = prepared.iter().position(|c| c.scored && !c.warmup) {
+            if !prepared.iter().any(|c| c.prefill_anchor) {
+                prepared[i].prefill_anchor = true;
+            }
+            if !prepared.iter().any(|c| c.quick_anchor) {
+                prepared[i].quick_anchor = true;
+            }
+        }
+        let cold = if with_cold {
+            Some(PreparedCase {
+                name: "cold".to_string(),
+                msgs: build_long(COLD_FILLER_RECORDS, CODE_PROMPT, &nonce),
+                max_tokens: 256,
+                timeout: 1800,
+                scored: false,
+                warmup: false,
+                prefill_anchor: false,
+                quick_anchor: false,
+            })
+        } else {
+            None
+        };
+        Ok(Materialized {
+            cases: prepared,
+            cold,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -274,8 +651,8 @@ struct ProbeRow {
 struct Suite {
     decode: f64,
     prefill: f64,
-    /// First-token latency on the anchor row (long-32k, short-512 in quick mode);
-    /// 0.0 = unavailable (treated as a neutral 1.0 ratio when scoring)
+    /// First-token latency on the anchor row (the prefill-anchor case; 0.0 =
+    /// unavailable, treated as a neutral 1.0 ratio when scoring)
     ttft: f64,
     /// Sample standard deviation of the scored decode values across reps
     /// (0.0 when fewer than 2 reps — a single sample carries no spread)
@@ -284,6 +661,8 @@ struct Suite {
     decode_n: usize,
     /// Probe rows dropped by the ptok sanity rule while this suite ran
     ptok_dropped: usize,
+    /// True when prefill/ttft came from the cold first-request probe (--cold)
+    cold: bool,
 }
 
 impl Suite {
@@ -297,7 +676,7 @@ impl Suite {
         }
     }
 
-    fn score(&self, base: &Suite, profile: Profile) -> f64 {
+    fn score(&self, base: &Suite, w: &Weights) -> f64 {
         let dr = self.decode / base.decode;
         let pr = if base.prefill > 0.0 {
             self.prefill / base.prefill
@@ -311,8 +690,7 @@ impl Suite {
         } else {
             1.0
         };
-        let (wt, wd, wp) = profile.weights();
-        wt * tr + wd * dr + wp * pr
+        w.ttft * tr + w.decode * dr + w.prefill * pr
     }
 }
 
@@ -461,66 +839,156 @@ fn filter_ptok_rows(rows: &[(String, ProbeRow, bool)]) -> (Vec<(String, ProbeRow
     (kept, dropped)
 }
 
-/// Run one probe suite. quick=true runs only warm-up + short-512 (one rep each); used for pruning.
-/// Full mode adds chat-8k (P5 realistic shape, ~8k-token prefill ≈ 2-3 min at the
-/// baseline's prefill rate — that cost lands on every scored pass).
+/// Measurement settings for one tune run: which suite definition, cold-anchor mode,
+/// and the adaptive-rounds CI95 target (0.0 = off). Threaded from run_tune through
+/// Search into every trial.
+#[derive(Debug, Clone)]
+pub struct MeasurePlan {
+    pub suite: SuiteConfig,
+    pub cold: bool,
+    pub ci_target: f64,
+}
+
+/// Probe order within a suite: forward on even rounds, reversed on odd rounds.
+/// Alternating cancels a monotonic drift gradient (thermal soak) across consecutive
+/// rounds — a within-suite analogue of the bench tool's A/B alternation — instead
+/// of loading it onto whichever cases happen to run late. Aggregation is
+/// order-insensitive, so only probe order changes.
+fn case_order(round: usize, n: usize) -> Vec<usize> {
+    if round % 2 == 1 {
+        (0..n).rev().collect()
+    } else {
+        (0..n).collect()
+    }
+}
+
+/// Relative CI95 half-width of the mean (CI95 / mean) — the adaptive-rounds stopping
+/// signal. INFINITY without ≥2 samples or a non-positive mean (never "good enough",
+/// so rounds run to the cap).
+fn rel_ci95(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return f64::INFINITY;
+    }
+    let (m, sd) = mean_sd(values);
+    if m <= 0.0 {
+        return f64::INFINITY;
+    }
+    1.96 * sd / m / (values.len() as f64).sqrt()
+}
+
+/// Statistical prune rule: a candidate is cut only when its quick decode is
+/// decisively below the line — the CI95 upper bound under it. One sample carries no
+/// spread (sd = 0), so the first probe falls back to the point estimate; from the
+/// second on, a borderline candidate survives to the full suite instead of being
+/// killed by noise. The asymmetry is deliberate: a false kill destroys a good
+/// candidate's evidence, a false survival only costs probe time.
+fn decisively_below(mean: f64, sd: f64, n: usize, line: f64) -> bool {
+    let ci = if n >= 2 {
+        1.96 * sd / (n as f64).sqrt()
+    } else {
+        0.0
+    };
+    mean + ci < line
+}
+
+/// Run the full probe suite against a live trial server. With plan.ci_target > 0,
+/// rounds continue past reps until the pooled relative decode CI95 is within the
+/// target (capped at +MAX_EXTRA_ROUNDS); extra rounds are cheap because identical
+/// prompts hit the prefix cache (decode-only, no re-prefill). 0.0 = fixed-reps,
+/// the historical behavior.
+///
 /// Rows whose ptok disagrees with its case's median by more than 2× are dropped
 /// before aggregation ([`filter_ptok_rows`]); the decode aggregate carries its
-/// sample sd and n for CI95 reporting.
-async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool) -> Result<Suite> {
-    let cases = probe_cases();
-    // Warm-up (unscored): mmap page faults and graph compilation on the first generation would pollute the measurements
-    if let Some((_, msgs, mt, _)) = cases.first() {
-        probe(http, base, msgs, *mt, 600).await?;
+/// sample sd and n for CI95 reporting. The prefill/ttft anchor is the prefill-
+/// anchor case's last row that actually processed a prompt (prefill Some): later
+/// identical-prompt reps are prefix-cache hits and must not overwrite a real
+/// measurement with zeros.
+async fn run_suite(
+    http: &reqwest::Client,
+    base: &str,
+    plan: &MeasurePlan,
+    reps: usize,
+) -> Result<Suite> {
+    let mat = plan.suite.materialize(plan.cold)?;
+    // Cold probe (full runs only): the server's first generation — mmap page faults
+    // and graph compilation land inside it. When it yields a prefill, it becomes
+    // the prefill/ttft anchor; its decode stays out of the scored pool (the warm
+    // decode aggregate is the scoring reference).
+    let mut cold_row: Option<ProbeRow> = None;
+    if let Some(c) = &mat.cold {
+        let row = probe(http, base, &c.msgs, c.max_tokens, c.timeout).await?;
+        if row.prefill.is_some() {
+            cold_row = Some(row);
+        }
     }
-    // Collect every row first (round-major order, as before); the ptok sanity pass
+    // Warm-up (unscored): mmap page faults and graph compilation on the first generation would pollute the measurements
+    if let Some(w) = mat.cases.iter().find(|c| c.warmup) {
+        probe(http, base, &w.msgs, w.max_tokens, w.timeout).await?;
+    }
+    // Collect every row first (round-major, zig-zag order); the ptok sanity pass
     // then drops contaminated / cache-hit rows before anything is aggregated.
     let mut collected: Vec<(String, ProbeRow, bool)> = Vec::new();
-    let rounds = if quick { 1 } else { reps.max(1) };
-    for _ in 0..rounds {
-        for (name, msgs, max_tokens, scored) in &cases {
-            if quick && *name != "short-512" {
-                continue;
-            }
-            // long-32k's ~40k-token prefill runs at only ~50-70 t/s under the ncmoe baseline:
-            // a full pass takes 600-830s, and thermal throttling makes it slower — 1800s leaves a 2-3x margin.
-            // chat-8k's ~8k-token prefill is ~20x cheaper → the default 600s is plenty.
-            let tmo = if *name == "long-32k" { 1800 } else { 600 };
-            let row = probe(http, base, msgs, *max_tokens, tmo).await?;
-            collected.push((name.clone(), row, *scored));
+    let min_rounds = reps.max(1);
+    let cap = min_rounds
+        + if plan.ci_target > 0.0 {
+            MAX_EXTRA_ROUNDS
+        } else {
+            0
+        };
+    let mut round = 0usize;
+    loop {
+        for idx in case_order(round, mat.cases.len()) {
+            let c = &mat.cases[idx];
+            let row = probe(http, base, &c.msgs, c.max_tokens, c.timeout).await?;
+            collected.push((c.name.clone(), row, c.scored));
+        }
+        round += 1;
+        if round >= cap || plan.ci_target <= 0.0 {
+            break;
+        }
+        let vals: Vec<f64> = collected
+            .iter()
+            .filter(|(_, _, scored)| *scored)
+            .filter_map(|(_, r, _)| r.decode)
+            .collect();
+        if rel_ci95(&vals) <= plan.ci_target {
+            break;
         }
     }
     let (collected, dropped) = filter_ptok_rows(&collected);
-    let mut rows: Vec<(String, ProbeRow)> = Vec::new();
     let mut scored_decode: Vec<f64> = Vec::new();
-    let mut long_prefill: Option<f64> = None;
-    let mut long_ttft: Option<f64> = None;
+    let mut anchor_prefill: Option<f64> = None;
+    let mut anchor_ttft: Option<f64> = None;
+    let anchor_name = mat
+        .cases
+        .iter()
+        .find(|c| c.prefill_anchor)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
     for (name, row, scored) in &collected {
         if let Some(d) = row.decode {
             if *scored {
                 scored_decode.push(d);
             }
-            if name == "long-32k" {
-                long_prefill = row.prefill;
-                long_ttft = row.ttft;
+            if name == &anchor_name && row.prefill.is_some() {
+                anchor_prefill = row.prefill;
+                anchor_ttft = row.ttft;
             }
-            rows.push((name.clone(), *row));
         }
     }
     if scored_decode.is_empty() {
         bail!("all probes failed (no valid decode)");
     }
     // Aggregate: decode = mean of the scored rows (with spread for CI95); prefill and
-    // ttft come from the anchor row — long-32k (quick mode approximates it with short-512)
+    // ttft come from the cold probe's row when cold mode produced one, else the anchor
     let (decode, decode_sd) = mean_sd(&scored_decode);
-    let (prefill, ttft) = if quick {
-        let r = rows.iter().find(|(n, _)| n == "short-512").map(|(_, r)| r);
-        (
-            r.and_then(|r| r.prefill).unwrap_or(0.0),
-            r.and_then(|r| r.ttft).unwrap_or(0.0),
-        )
-    } else {
-        (long_prefill.unwrap_or(0.0), long_ttft.unwrap_or(0.0))
+    let (prefill, ttft, cold) = match cold_row {
+        Some(r) => (r.prefill.unwrap_or(0.0), r.ttft.unwrap_or(0.0), true),
+        None => (
+            anchor_prefill.unwrap_or(0.0),
+            anchor_ttft.unwrap_or(0.0),
+            false,
+        ),
     };
     Ok(Suite {
         decode,
@@ -529,7 +997,77 @@ async fn run_suite(http: &reqwest::Client, base: &str, reps: usize, quick: bool)
         decode_sd,
         decode_n: scored_decode.len(),
         ptok_dropped: dropped,
+        cold,
     })
+}
+
+/// The quick pruning gate: warm-up once, then sample the quick-anchor case up to
+/// QUICK_GATE_MAX_REPS times, stopping early when the verdict is decided (decisively
+/// below the line → prune; point estimate already at/above it → survive). Returns
+/// the gate's Suite (decode mean ± spread of the samples; prefill/ttft from the
+/// last row — quick rows are prefix-cache hits after the warm-up, so those fields
+/// are ~zero and unused for scoring) and the prune flag. The ptok sanity rule does
+/// not apply here: every sample is the same prompt (median ≈ 0 → the rule would
+/// stand down anyway).
+async fn run_quick_gate(
+    http: &reqwest::Client,
+    base: &str,
+    plan: &MeasurePlan,
+    base_decode: f64,
+    threshold: f64,
+) -> Result<(Suite, bool)> {
+    let mat = plan.suite.materialize(false)?;
+    let line = base_decode * threshold;
+    if let Some(w) = mat.cases.iter().find(|c| c.warmup) {
+        probe(http, base, &w.msgs, w.max_tokens, w.timeout).await?;
+    }
+    let anchor = mat
+        .cases
+        .iter()
+        .find(|c| c.quick_anchor)
+        .ok_or_else(|| anyhow!("suite config has no quick-anchor case"))?;
+    let mut samples: Vec<f64> = Vec::new();
+    let mut last = ProbeRow {
+        decode: None,
+        prefill: None,
+        ttft: None,
+        ptok: 0,
+    };
+    let mut pruned = false;
+    for _ in 0..QUICK_GATE_MAX_REPS {
+        let row = probe(http, base, &anchor.msgs, anchor.max_tokens, anchor.timeout).await?;
+        last = row;
+        if let Some(d) = row.decode {
+            samples.push(d);
+        }
+        if samples.is_empty() {
+            continue; // metrics missing so far — keep sampling
+        }
+        let (mean, sd) = mean_sd(&samples);
+        if decisively_below(mean, sd, samples.len(), line) {
+            pruned = true;
+            break;
+        }
+        if mean >= line {
+            break; // point estimate already clears the line → cannot be pruned
+        }
+    }
+    if samples.is_empty() {
+        bail!("all quick probes failed (no valid decode)");
+    }
+    let (decode, decode_sd) = mean_sd(&samples);
+    Ok((
+        Suite {
+            decode,
+            prefill: last.prefill.unwrap_or(0.0),
+            ttft: last.ttft.unwrap_or(0.0),
+            decode_sd,
+            decode_n: samples.len(),
+            ptok_dropped: 0,
+            cold: false,
+        },
+        pruned,
+    ))
 }
 
 // ───────────────────────── Canary probes (P4 quality layer) ─────────────────────────
@@ -817,9 +1355,9 @@ struct TrialResult {
     draft_accept: Option<f64>,
 }
 
-/// One trial: spawn → (with a gate set, run the quick probes first and prune on
-/// a miss) → kill. The server process is always stopped before the result or
-/// error is returned, win or lose.
+/// One trial: spawn → (with a gate set, run the quick gate first and prune on a
+/// decisive miss) → kill. The server process is always stopped before the result
+/// or error is returned, win or lose.
 async fn run_trial(
     cmd_raw: &str,
     port: u16,
@@ -827,6 +1365,7 @@ async fn run_trial(
     reps: usize,
     gate: Option<f64>,
     base_decode: f64,
+    plan: &MeasurePlan,
 ) -> Result<TrialResult> {
     let t_load = std::time::Instant::now();
     let (prog, args) = prepare_tokens(cmd_raw, port)?;
@@ -843,14 +1382,14 @@ async fn run_trial(
 
     let res: Result<(Suite, bool), anyhow::Error> = async {
         if let Some(threshold) = gate {
-            let q = run_suite(&http, &base, reps, true).await?;
-            if q.decode < base_decode * threshold {
+            let (q, pruned) = run_quick_gate(&http, &base, plan, base_decode, threshold).await?;
+            if pruned {
                 return Ok((q, true));
             }
-            let full = run_suite(&http, &base, reps, false).await?;
+            let full = run_suite(&http, &base, plan, reps).await?;
             Ok((full, false))
         } else {
-            let full = run_suite(&http, &base, reps, false).await?;
+            let full = run_suite(&http, &base, plan, reps).await?;
             Ok((full, false))
         }
     }
@@ -1146,8 +1685,11 @@ struct Search {
     model: String,
     cmd_raw: String,
     base: Suite,
-    /// Workload profile for scoring (P5): every score uses these weights
-    profile: Profile,
+    /// Normalized scoring weights (profile or suite-config override): every score
+    /// uses these
+    weights: Weights,
+    /// Measurement settings (suite definition, cold mode, CI target) for every trial
+    plan: MeasurePlan,
     gpu_total: Option<u64>,
     health_timeout: u64,
     reps: usize,
@@ -1285,12 +1827,21 @@ impl Search {
             self.reps,
             gate,
             self.base.decode,
+            &self.plan,
         )
         .await
         {
             Ok(tr) if tr.pruned => {
                 let ratio = tr.suite.decode / self.base.decode;
-                println!("✗ pruned (quick decode ratio {ratio:.2} < {PRUNE_RATIO})");
+                let ci = if tr.suite.decode_n >= 2 {
+                    1.96 * tr.suite.decode_sd / (tr.suite.decode_n as f64).sqrt()
+                } else {
+                    0.0
+                };
+                let upper_ratio = (tr.suite.decode + ci) / self.base.decode;
+                println!(
+                    "✗ pruned (quick decode ratio {ratio:.2}, CI95 upper {upper_ratio:.2} < {PRUNE_RATIO})"
+                );
                 record_trial(
                     &self.config_path,
                     &self.model,
@@ -1300,12 +1851,14 @@ impl Search {
                     None,
                     self.gpu_total,
                     Some(&format!(
-                        "pruned: quick decode ratio {ratio:.2} < {PRUNE_RATIO}"
+                        "pruned: quick decode CI95 upper {upper_ratio:.2} < {PRUNE_RATIO} (mean ratio {ratio:.2}, n={})",
+                        tr.suite.decode_n
                     )),
                 );
                 self.records.push(serde_json::json!({
                     "i": i + 1, "params": params, "outcome": "pruned",
                     "score": BAD_SCORE, "quick_decode_ratio": ratio,
+                    "quick_decode_ci_upper": upper_ratio,
                     "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
                 }));
                 RoundRes {
@@ -1345,7 +1898,7 @@ impl Search {
                 }
             }
             Ok(tr) if is_control => {
-                let d = tr.suite.score(&self.base, self.profile);
+                let d = tr.suite.score(&self.base, &self.weights);
                 self.drift = Some(d);
                 self.control_done = true;
                 println!("✓ control round: score={d:.3} = environment drift factor; later scores are divided by it");
@@ -1366,7 +1919,7 @@ impl Search {
                 }
             }
             Ok(tr) => {
-                let raw = tr.suite.score(&self.base, self.profile);
+                let raw = tr.suite.score(&self.base, &self.weights);
                 let score = raw / self.drift.unwrap_or(1.0);
                 // Grab display values first; best moves tr later
                 let decode_tps = (tr.suite.decode * 10.0).round() / 10.0;
@@ -1872,6 +2425,21 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             .with_context(|| format!("invalid profile '{v}' for '{}'", args.model))?,
         None => Profile::Balanced,
     };
+    // Suite config: --suite wins; absent = the built-in coding-agent suite.
+    // Validate before any measurement — a broken config must fail fast, not after
+    // an hour of baseline runs.
+    let suite_cfg = match args.suite.as_deref() {
+        Some(p) => SuiteConfig::load(p).with_context(|| format!("invalid suite config '{p}'"))?,
+        None => SuiteConfig::builtin(),
+    };
+    suite_cfg.validate()?;
+    // Scoring weights: the suite config's "weights" override the profile's
+    let weights = suite_cfg.effective_weights(profile)?;
+    let plan = MeasurePlan {
+        suite: suite_cfg.clone(),
+        cold: args.cold,
+        ci_target: args.ci_target,
+    };
     let cmd_raw = tuner::model_cmd(&cfg, &args.model)?.to_string();
     let model_path = tuner::extract_model_path(&cmd_raw)
         .ok_or_else(|| anyhow!("cmd has no model file (-m); cannot tune"))?;
@@ -1919,13 +2487,41 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             .join("  ")
     );
     println!(
-        "[relama tune] trials : {} (reps={}, health-check timeout {}s)",
-        args.trials, args.reps, health_timeout
+        "[relama tune] trials : {} (reps={}, health-check timeout {}s{})",
+        args.trials,
+        args.reps,
+        health_timeout,
+        if args.ci_target > 0.0 {
+            format!(
+                ", adaptive rounds until decode CI95 ≤ {:.1}% of mean",
+                args.ci_target * 100.0
+            )
+        } else {
+            String::new()
+        }
     );
-    let (wt, wd, wp) = profile.weights();
     println!(
-        "[relama tune] scoring: profile {} — {wt:.1} x ttft ratio + {wd:.1} x decode ratio + {wp:.1} x prefill ratio (vs baseline; failed candidates score {BAD_SCORE})\n",
-        profile.label()
+        "[relama tune] suite  : {} — {} cases, cold={} ({})",
+        args.suite.as_deref().unwrap_or("built-in coding-agent"),
+        suite_cfg.case_count(),
+        args.cold,
+        if args.cold {
+            "prefill/TTFT anchored on the cold first-request probe"
+        } else {
+            "prefill/TTFT anchored on the prefill-anchor case"
+        }
+    );
+    println!(
+        "[relama tune] scoring: profile {}{} — {:.2} x ttft ratio + {:.2} x decode ratio + {:.2} x prefill ratio (vs baseline; failed candidates score {BAD_SCORE})\n",
+        profile.label(),
+        if suite_cfg.weights.is_some() {
+            " + suite-config weights"
+        } else {
+            ""
+        },
+        weights.ttft,
+        weights.decode,
+        weights.prefill
     );
 
     // Card total VRAM for the guard and the archive env (inert without nvidia-smi)
@@ -1937,12 +2533,20 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     print!("[baseline] warm-up round (discarded)... ");
     std::io::Write::flush(&mut std::io::stdout()).ok();
     let base_port = alloc_free_port(args.port_start)?;
-    let warm = run_trial(&cmd_raw, base_port, health_timeout, args.reps, None, 0.0)
-        .await
-        .map_err(|e| {
-            println!("failed");
-            e.context("baseline failed to start; fix the current parameters before tuning")
-        })?;
+    let warm = run_trial(
+        &cmd_raw,
+        base_port,
+        health_timeout,
+        args.reps,
+        None,
+        0.0,
+        &plan,
+    )
+    .await
+    .map_err(|e| {
+        println!("failed");
+        e.context("baseline failed to start; fix the current parameters before tuning")
+    })?;
     record_trial(
         config_path,
         &args.model,
@@ -1956,7 +2560,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     println!("done; cooling down, then re-measuring the baseline (scoring reference)... ");
     tokio::time::sleep(BASE_WARMUP_GAP).await;
     let port2 = alloc_free_port(args.port_start)?;
-    let base = run_trial(&cmd_raw, port2, health_timeout, args.reps, None, 0.0)
+    let base = run_trial(&cmd_raw, port2, health_timeout, args.reps, None, 0.0, &plan)
         .await
         .map_err(|e| {
             println!("failed");
@@ -2008,7 +2612,8 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         model: args.model.clone(),
         cmd_raw: cmd_raw.clone(),
         base: base.suite,
-        profile,
+        weights,
+        plan: plan.clone(),
         gpu_total,
         health_timeout,
         reps: args.reps,
@@ -2107,6 +2712,10 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "model": args.model,
         "model_path": model_path,
         "profile": profile.label(),
+        "weights": serde_json::json!([weights.ttft, weights.decode, weights.prefill]),
+        "cold": args.cold,
+        "suite": args.suite,
+        "ci_target": args.ci_target,
         "base_cmd": cmd_raw,
         "base_decode_tps": (base_decode * 10.0).round() / 10.0,
         "base_prefill_tps": (base_prefill * 10.0).round() / 10.0,
@@ -2123,6 +2732,7 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             "decode_ci95": (tr.suite.decode_ci95() * 100.0).round() / 100.0,
             "prefill_tps": (tr.suite.prefill * 10.0).round() / 10.0,
             "ttft_secs": (tr.suite.ttft * 10.0).round() / 10.0,
+            "cold_anchor": tr.suite.cold,
             "draft_accept": tr.draft_accept,
             "peak_mem_mb": tr.peak_mib,
             "consistency": canary_consistency(&tr.canary, &search.base_outputs),
@@ -2418,6 +3028,7 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
         let s = Suite {
             decode: 100.0,
@@ -2426,15 +3037,16 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
         // balanced (historical default, no ttft weight): 0.6 × (100/50) + 0.4 × (1000/2000) = 1.4
-        assert!((s.score(&base, Profile::Balanced) - 1.4).abs() < 1e-9);
+        assert!((s.score(&base, &Weights::from_profile(Profile::Balanced)) - 1.4).abs() < 1e-9);
         // bulk has no ttft weight either: 0.2×2 + 0.8×0.5 = 0.8
-        assert!((s.score(&base, Profile::Bulk) - 0.8).abs() < 1e-9);
+        assert!((s.score(&base, &Weights::from_profile(Profile::Bulk)) - 0.8).abs() < 1e-9);
         // Same suite, same base — the profile changes the score (P5 acceptance):
         // interactive 0.5 ttft / 0.5 decode → ttft ratio inverted (40s vs 20s = 2.0)
         // → 0.5×2 + 0.5×2 = 2.0
-        assert!((s.score(&base, Profile::Interactive) - 2.0).abs() < 1e-9);
+        assert!((s.score(&base, &Weights::from_profile(Profile::Interactive)) - 2.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2446,6 +3058,7 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
         let s = Suite {
             decode: 100.0,
@@ -2454,9 +3067,10 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
         // both sides unmeasured → neutral 1.0: 0.5×1 + 0.5×2 = 1.5
-        assert!((s.score(&base, Profile::Interactive) - 1.5).abs() < 1e-9);
+        assert!((s.score(&base, &Weights::from_profile(Profile::Interactive)) - 1.5).abs() < 1e-9);
         // one-sided unavailability is neutral too
         let base2 = Suite {
             decode: 50.0,
@@ -2465,6 +3079,7 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
         let s2 = Suite {
             decode: 100.0,
@@ -2473,8 +3088,11 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
-        assert!((s2.score(&base2, Profile::Interactive) - 1.5).abs() < 1e-9);
+        assert!(
+            (s2.score(&base2, &Weights::from_profile(Profile::Interactive)) - 1.5).abs() < 1e-9
+        );
         // with both measured, lower TTFT scores higher: 0.5×(40/10) + 0.5×2 = 3.0
         let s3 = Suite {
             decode: 100.0,
@@ -2483,8 +3101,11 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
-        assert!((s3.score(&base2, Profile::Interactive) - 3.0).abs() < 1e-9);
+        assert!(
+            (s3.score(&base2, &Weights::from_profile(Profile::Interactive)) - 3.0).abs() < 1e-9
+        );
     }
 
     #[test]
@@ -2506,6 +3127,7 @@ mod tests {
             decode_sd: 1.0,
             decode_n: 4,
             ptok_dropped: 0,
+            cold: false,
         };
         assert!((s.decode_ci95() - 0.98).abs() < 1e-9);
         // no samples → neutral 0.0, never a division by zero
@@ -2516,6 +3138,7 @@ mod tests {
             decode_sd: 0.0,
             decode_n: 0,
             ptok_dropped: 0,
+            cold: false,
         };
         assert_eq!(s0.decode_ci95(), 0.0);
     }
@@ -2585,22 +3208,211 @@ mod tests {
     }
 
     #[test]
-    fn chat_prompt_is_multi_turn_and_roughly_8k() {
-        let msgs = chat_prompt();
-        // Real chat shape: system (nonce + tools + past turns) → user → assistant → user
-        let roles: Vec<&str> = msgs.iter().map(|(r, _)| r.as_str()).collect();
+    fn builtin_suite_materializes_to_the_historical_probes() {
+        let cfg = SuiteConfig::builtin();
+        let mat = cfg.materialize(false).unwrap();
+        assert!(mat.cold.is_none());
+        let names: Vec<&str> = mat.cases.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["warmup", "short-512", "short-1024", "long-32k", "chat-8k"]
+        );
+        // Flags mirror the historical hard-coded run: warm-up unscored, long is the
+        // prefill anchor with the 1800s timeout, short-512 is the quick-gate anchor
+        let warmup = &mat.cases[0];
+        assert!(warmup.warmup && !warmup.scored && warmup.max_tokens == 64);
+        let long = &mat.cases[3];
+        assert!(long.prefill_anchor && long.timeout == 1800 && long.scored);
+        assert!(mat.cases[1].quick_anchor && mat.cases[1].max_tokens == 512);
+
+        // Chat case: real chat shape, nonce first, tool schemas present, ~8k tokens
+        let chat = &mat.cases[4];
+        let roles: Vec<&str> = chat.msgs.iter().map(|(r, _)| r.as_str()).collect();
         assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
-        let system = &msgs[0].1;
-        // Nonce first (prefix-cache defense), tool schemas present
+        let system = &chat.msgs[0].1;
         assert!(system.starts_with("[probe-nonce "));
         assert!(system.contains("read_file"));
         assert!(system.contains("run_bash"));
-        // Rough size: ~4 chars/token → the ~8k-token target lands in 20k..48k chars
-        let chars: usize = msgs.iter().map(|(_, c)| c.len()).sum();
+        let chars: usize = chat.msgs.iter().map(|(_, c)| c.len()).sum();
         assert!(
             (20_000..48_000).contains(&chars),
             "chat prompt is {chars} chars (target ~8k tokens)"
         );
+
+        // Long case: nonce head, filler records, question at the tail
+        let long_msgs = &long.msgs;
+        assert!(long_msgs[0].1.starts_with("[probe-nonce "));
+        assert!(long_msgs[0].1.contains("Record 1199:"));
+        assert!(long_msgs.last().unwrap().1.contains(CODE_PROMPT));
+
+        // Cold mode appends the unscored cold probe case
+        let mat_cold = cfg.materialize(true).unwrap();
+        let cold = mat_cold.cold.unwrap();
+        assert_eq!(cold.name, "cold");
+        assert!(!cold.scored && cold.timeout == 1800 && cold.max_tokens == 256);
+        // The scored suite is untouched by cold mode
+        assert_eq!(mat_cold.cases.len(), mat.cases.len());
+    }
+
+    #[test]
+    fn weights_normalize_and_reject_bad_input() {
+        // Balanced weights already sum to 1.0 → unchanged
+        let w = Weights::normalized(0.0, 0.6, 0.4).unwrap();
+        assert_eq!(
+            w,
+            Weights {
+                ttft: 0.0,
+                decode: 0.6,
+                prefill: 0.4
+            }
+        );
+        // [3, 1, 0] → 0.75 / 0.25 / 0.0
+        let w = Weights::normalized(3.0, 1.0, 0.0).unwrap();
+        assert!((w.ttft - 0.75).abs() < 1e-12);
+        assert!((w.decode - 0.25).abs() < 1e-12);
+        assert_eq!(w.prefill, 0.0);
+        // Rejections: negative, zero-sum, NaN, infinity
+        assert!(Weights::normalized(0.5, -0.5, 0.5).is_err());
+        assert!(Weights::normalized(0.0, 0.0, 0.0).is_err());
+        assert!(Weights::normalized(f64::NAN, 1.0, 0.0).is_err());
+        assert!(Weights::normalized(f64::INFINITY, 1.0, 0.0).is_err());
+        // Profile routing reproduces the historical built-in weights
+        assert_eq!(
+            Weights::from_profile(Profile::Interactive),
+            Weights {
+                ttft: 0.5,
+                decode: 0.5,
+                prefill: 0.0
+            }
+        );
+        assert_eq!(
+            Weights::from_profile(Profile::Bulk),
+            Weights {
+                ttft: 0.0,
+                decode: 0.2,
+                prefill: 0.8
+            }
+        );
+        assert_eq!(
+            Weights::from_profile(Profile::Balanced),
+            Weights {
+                ttft: 0.0,
+                decode: 0.6,
+                prefill: 0.4
+            }
+        );
+    }
+
+    #[test]
+    fn suite_config_parses_weights_and_cases_with_validation() {
+        // Parse: custom weights + a minimal two-case suite with serde defaults
+        // (prompt is the tagged enum — kind inside the object)
+        let json = r#"{
+            "weights": [2, 2, 0],
+            "cases": [
+                { "name": "a", "prompt": { "kind": "single", "prompt": "hello" } },
+                { "name": "b", "prompt": { "kind": "long", "records": 10, "question": "summarize" },
+                  "prefill_anchor": true }
+            ]
+        }"#;
+        let cfg: SuiteConfig = serde_json::from_str(json).unwrap();
+        // [2,2,0] normalizes to 0.5/0.5/0 — overrides the profile entirely
+        let w = cfg.effective_weights(Profile::Bulk).unwrap();
+        assert!((w.ttft - 0.5).abs() < 1e-12 && (w.decode - 0.5).abs() < 1e-12 && w.prefill == 0.0);
+        // Serde defaults fill in max_tokens/scored/timeout/flags
+        assert_eq!(cfg.cases[0].max_tokens, 256);
+        assert!(cfg.cases[0].scored && !cfg.cases[0].quick_anchor);
+        assert_eq!(cfg.cases[0].timeout, 600);
+        assert_eq!(cfg.case_count(), 2);
+        cfg.validate().unwrap();
+
+        // Absent cases → built-in suite; absent weights → profile weights
+        let empty: SuiteConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.case_count(), 5);
+        assert_eq!(
+            empty.effective_weights(Profile::Interactive).unwrap(),
+            Weights::from_profile(Profile::Interactive)
+        );
+
+        // Validation errors each fire with a distinct message
+        let dup = r#"{"cases": [
+            { "name": "x", "prompt": { "kind": "single", "prompt": "a" } },
+            { "name": "x", "prompt": { "kind": "single", "prompt": "b" } }]}"#;
+        let e = serde_json::from_str::<SuiteConfig>(dup)
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("duplicate case name"));
+
+        let no_scored = r#"{"cases": [
+            { "name": "w", "prompt": { "kind": "single", "prompt": "a" }, "scored": false, "warmup": true }]}"#;
+        let e = serde_json::from_str::<SuiteConfig>(no_scored)
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("no scored non-warm-up case"));
+
+        let two_anchors = r#"{"cases": [
+            { "name": "a", "prompt": { "kind": "single", "prompt": "a" }, "prefill_anchor": true },
+            { "name": "b", "prompt": { "kind": "single", "prompt": "b" }, "prefill_anchor": true }]}"#;
+        let e = serde_json::from_str::<SuiteConfig>(two_anchors)
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("prefill_anchor"));
+
+        let empty_chat = r#"{"cases": [
+            { "name": "c", "prompt": { "kind": "chat", "system": "sys {nonce}", "turns": 0, "messages": [] } }]}"#;
+        let e = serde_json::from_str::<SuiteConfig>(empty_chat)
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("no messages"));
+
+        let warmup_anchor = r#"{"cases": [
+            { "name": "w", "prompt": { "kind": "single", "prompt": "a" }, "warmup": true, "quick_anchor": true },
+            { "name": "b", "prompt": { "kind": "single", "prompt": "b" } }]}"#;
+        let e = serde_json::from_str::<SuiteConfig>(warmup_anchor)
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("cannot be an anchor"));
+    }
+
+    #[test]
+    fn case_order_alternates_direction_per_round() {
+        // Even rounds run forward, odd rounds reversed — zig-zag cancels monotonic drift
+        assert_eq!(case_order(0, 3), vec![0, 1, 2]);
+        assert_eq!(case_order(1, 3), vec![2, 1, 0]);
+        assert_eq!(case_order(2, 3), vec![0, 1, 2]);
+        // Single case: order is trivially the same either way
+        assert_eq!(case_order(5, 1), vec![0]);
+    }
+
+    #[test]
+    fn pruning_requires_a_decisive_ci_miss() {
+        // n=1 has no CI → point estimate decides
+        assert!(decisively_below(70.0, 0.0, 1, 85.0));
+        assert!(!decisively_below(90.0, 0.0, 1, 85.0));
+        // n=2, noisy: mean below the line but the CI95 upper bound crosses it → survive
+        // (sd 2.83 → 1.96×2.83/√2 ≈ 3.93; upper ≈ 85.93 > 85)
+        assert!(!decisively_below(82.0, 2.83, 2, 85.0));
+        // n=2, tight: mean far below with a narrow CI → prune
+        assert!(decisively_below(60.0, 1.0, 2, 85.0));
+    }
+
+    #[test]
+    fn rel_ci95_stopping_signal() {
+        // No usable sample → infinite CI (keep measuring, never stop on noise)
+        assert_eq!(rel_ci95(&[]), f64::INFINITY);
+        assert_eq!(rel_ci95(&[100.0]), f64::INFINITY);
+        assert_eq!(rel_ci95(&[0.0, 0.0]), f64::INFINITY);
+        // Tight repeats → tiny relative CI
+        let tight = [100.0, 100.5, 99.8, 100.2];
+        assert!(rel_ci95(&tight) < 0.02);
+        // Wild spread → large relative CI (sd ≈ 27.1 on mean 80)
+        let noisy = [100.0, 60.0, 110.0, 50.0];
+        assert!(rel_ci95(&noisy) > 0.2);
     }
 
     #[test]
@@ -2837,8 +3649,14 @@ mod tests {
                 decode_sd: 0.0,
                 decode_n: 0,
                 ptok_dropped: 0,
+                cold: false,
             },
-            profile: Profile::Balanced,
+            weights: Weights::from_profile(Profile::Balanced),
+            plan: MeasurePlan {
+                suite: SuiteConfig::builtin(),
+                cold: false,
+                ci_target: 0.0,
+            },
             gpu_total: Some(gpu_total),
             health_timeout: 60,
             reps: 3,
