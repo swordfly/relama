@@ -60,7 +60,7 @@ models:
 
   # --- Example 1: Qwen4-35B-A3B (MoE), tuned for a 16 GB GPU ---
   # This config fits a 35B-A3B MoE model on a 16 GB card. It offloads expert
-  # layers to CPU (-ncmoe 14), uses q8_0 KV cache, and MTP speculative decoding.
+  # layers to CPU (-ncmoe 16), uses q8_0 KV cache, and MTP speculative decoding.
   # The n-gram table is a separate shard and uses SSD mmap. The chat template
   # file is the qwen4 tool-reference jinja. This repo keeps a copy at
   # templates/qwen4-chat-template-tool-reference.jinja. Copy it to your model
@@ -73,7 +73,7 @@ models:
       --ple C:\models\qwen4\ISTA-DASLab\ngram\Qwen4-35B-A3B-ngram-BF16.gguf
       --mmproj C:\models\qwen4\mmproj-BF16.gguf --image-min-tokens 1024 --no-mmproj-offload
       -a qwen4 --load-mode none --lazy-mode off -ot per_layer_token_embd=CPU
-      -ngl all -sm layer -ncmoe 14 --moe-cache-mib 1536
+      -ngl all -sm layer -ncmoe 16 --moe-cache-mib 1536
       -c 131072 -ctk q8_0 -ctv q8_0 -fa on -ub 1024
       -np 1 --jinja --cache-reuse 256 --metrics -t 14
       --chat-template-file C:\models\qwen4\qwen4-chat-template-tool-reference.jinja
