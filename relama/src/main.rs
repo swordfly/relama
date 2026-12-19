@@ -5,6 +5,7 @@ mod config;
 mod manager;
 mod nvml;
 mod proxy;
+mod report;
 mod slog;
 mod state;
 mod tune;
@@ -166,6 +167,9 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
         Some(Command::History { model, knob }) => {
             return tune::run_history(&config_path, &model, knob.as_deref());
+        }
+        Some(Command::Report { model, out }) => {
+            return report::run_report(&config_path, &model, &out);
         }
         None => {}
     }
@@ -534,6 +538,19 @@ enum Command {
         /// Single-knob cross-date comparison for this knob (e.g. --knob ncmoe)
         #[arg(long, value_name = "NAME")]
         knob: Option<String>,
+    },
+
+    /// Render a self-contained HTML report for one model: conclusions, per-case
+    /// comparison over the sample distribution, interactive charts, and detail
+    /// tables. Reads relama-archive.jsonl + relama-tuner.json next to the config;
+    /// the output file works offline with no external requests.
+    Report {
+        /// Model id (the key under models: in the yaml)
+        model: String,
+
+        /// Output HTML path (default: tune-report.html in the current directory)
+        #[arg(long, value_name = "PATH", default_value = "tune-report.html")]
+        out: String,
     },
 }
 

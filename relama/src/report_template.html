@@ -1,0 +1,850 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relama Tune Report</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface: #ffffff; --page: #f9f9f9; --ink: #191919; --ink2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --good: #0aac23; --warn: #fbb315; --serious: #f18a59; --crit: #dc3c3d;
+  --delta-good: #006c10;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+  --other: #9a9a9a;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface: #191919; --page: #0b0b0b; --ink: #efefef; --ink2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --delta-good: #53c556;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+    --other: #7d7d7d;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface: #191919; --page: #0b0b0b; --ink: #efefef; --ink2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --delta-good: #53c556;
+  --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+  --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+  --other: #7d7d7d;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+header { background: var(--surface); border-bottom: 1px solid var(--border); }
+.hdr-inner { max-width: 1080px; margin: 0 auto; padding: 20px 24px 14px; display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; }
+h1 { font-size: 20px; margin: 0 0 4px; font-weight: 700; }
+.meta { margin: 0; color: var(--ink2); font-size: 12.5px; }
+#theme-toggle {
+  flex: none; border: 1px solid var(--axis); background: var(--surface); color: var(--ink);
+  border-radius: 6px; padding: 6px 12px; font-size: 12.5px; cursor: pointer;
+}
+#theme-toggle:hover { border-color: var(--ink2); }
+nav { max-width: 1080px; margin: 0 auto; padding: 0 24px 10px; display: flex; gap: 4px; flex-wrap: wrap; }
+nav a { color: var(--ink2); text-decoration: none; font-size: 13px; padding: 4px 10px; border-radius: 6px; }
+nav a:hover { background: var(--page); color: var(--ink); }
+main { max-width: 1080px; margin: 0 auto; padding: 20px 24px 48px; }
+section { scroll-margin-top: 64px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }
+h2 { font-size: 15.5px; margin: 0 0 4px; font-weight: 700; }
+.sub { color: var(--ink2); font-size: 12.5px; font-weight: 400; }
+.chart-note { color: var(--ink2); font-size: 12px; margin: 6px 0 0; }
+/* hero + tiles */
+.hero-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin: 6px 0 2px; }
+.hero-value { font-size: 52px; font-weight: 700; line-height: 1.1; }
+.hero-unit { font-size: 16px; color: var(--ink2); }
+.hero-delta { font-size: 15px; font-weight: 600; }
+.hero-delta.up { color: var(--delta-good); }
+.hero-delta.down { color: var(--crit); }
+.hero-delta.flat { color: var(--ink2); }
+.hero-sub { color: var(--ink2); font-size: 13px; margin: 4px 0 16px; }
+.hero-sub b { color: var(--ink); font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.tile { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.tile .t-label { font-size: 12px; color: var(--ink2); margin-bottom: 2px; }
+.tile .t-value { font-size: 19px; font-weight: 600; }
+.tile .t-note { font-size: 11.5px; color: var(--ink2); margin-top: 2px; }
+/* badges */
+.badge { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border); white-space: nowrap; }
+.badge.win { color: var(--good); }
+.badge.loss { color: var(--crit); }
+.badge.tie, .badge.unknown { color: var(--ink2); }
+.badge.ok { color: var(--good); }
+.badge.oom, .badge.fail { color: var(--crit); }
+.badge.pruned { color: var(--ink2); }
+.badge.missing { color: var(--ink2); }
+/* tables */
+.table-wrap { overflow-x: auto; margin-top: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--ink2); font-weight: 600; font-size: 12px; }
+th[data-sort] { cursor: pointer; user-select: none; }
+th[data-sort]:hover { color: var(--ink); }
+th .arrow { font-size: 10px; margin-left: 3px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.pos { color: var(--delta-good); }
+td.neg { color: var(--crit); }
+tr:hover td { background: var(--page); }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 7px; vertical-align: -1px; }
+.cur-chip { font-size: 11px; color: var(--ink2); border: 1px solid var(--axis); border-radius: 8px; padding: 0 6px; margin-left: 7px; }
+/* legend */
+.legend { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; font-size: 12.5px; color: var(--ink2); }
+.legend .key { display: inline-flex; align-items: center; gap: 6px; }
+.legend .key-line { display: inline-block; width: 16px; height: 3px; border-radius: 2px; }
+.legend .key-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--surface); }
+/* filter row */
+.filter-row { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; font-size: 13px; color: var(--ink2); }
+.filter-row select {
+  background: var(--surface); color: var(--ink); border: 1px solid var(--axis);
+  border-radius: 6px; padding: 5px 8px; font-size: 13px; max-width: 320px;
+}
+/* svg charts */
+svg { display: block; width: 100%; height: auto; }
+.grid-line { stroke: var(--grid); stroke-width: 1; }
+.axis-line { stroke: var(--axis); stroke-width: 1; }
+.ref-line { stroke: var(--ink2); stroke-width: 1.5; stroke-dasharray: 5 4; opacity: 0.8; }
+.tick { fill: var(--ink2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.case-label { fill: var(--ink2); font-size: 12px; }
+.value-label { fill: var(--ink); font-size: 12px; font-weight: 600; }
+.ref-label { fill: var(--ink2); font-size: 11px; }
+.dot { stroke: var(--surface); stroke-width: 2px; transition: r 0.1s ease; }
+.hit { fill: transparent; cursor: pointer; outline: none; }
+.mark:hover .dot, .mark:focus-within .dot { r: 7; }
+.hit:focus-visible { stroke: var(--ink2); stroke-width: 1.5px; }
+.connector { stroke: var(--ink2); stroke-width: 2; opacity: 0.35; stroke-linecap: round; }
+.whisker { stroke-width: 2; stroke-linecap: round; opacity: 0.9; }
+.bar { stroke: none; }
+.bar-label { fill: var(--ink); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+/* tooltip */
+#tooltip {
+  position: fixed; z-index: 50; pointer-events: none;
+  background: var(--surface); border: 1px solid var(--axis); border-radius: 8px;
+  padding: 8px 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.18); max-width: 320px;
+}
+#tooltip .tip-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+#tooltip .tip-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink2); }
+#tooltip .tip-row .line-key { display: inline-block; width: 12px; height: 3px; border-radius: 2px; flex: none; }
+#tooltip .tip-row .tip-value { color: var(--ink); font-weight: 600; }
+/* empty state */
+.empty { color: var(--ink2); font-size: 13px; padding: 18px 4px; }
+footer { color: var(--ink2); font-size: 12px; margin-top: 8px; line-height: 1.7; }
+footer code { font-size: 11.5px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="hdr-inner">
+    <div>
+      <h1>Relama Tune Report · <span id="hdr-model"></span></h1>
+      <p class="meta" id="hdr-meta"></p>
+    </div>
+    <button id="theme-toggle" type="button" aria-label="切换深浅色主题"></button>
+  </div>
+  <nav>
+    <a href="#sec-conclusion">结论</a>
+    <a href="#sec-cases">样本分布对照</a>
+    <a href="#sec-charts">图表</a>
+    <a href="#sec-groups">参数组合</a>
+    <a href="#sec-events">明细</a>
+  </nav>
+</header>
+<main>
+  <section id="sec-conclusion">
+    <div class="card">
+      <h2>结论</h2>
+      <div id="hero"></div>
+      <div id="tiles" class="tiles"></div>
+    </div>
+  </section>
+  <section id="sec-cases">
+    <div class="card">
+      <h2>按样本分布的对照表 <span class="sub" id="cases-sub"></span></h2>
+      <div id="cases-body"></div>
+    </div>
+  </section>
+  <section id="sec-charts">
+    <div class="card">
+      <h2>各场景 decode 对比 <span class="sub">基线 vs 最优 · 点 = 均值，误差线 = 95% CI</span></h2>
+      <div id="chart-dumbbell"></div>
+      <div class="legend" id="legend-dumbbell"></div>
+    </div>
+    <div class="card">
+      <h2>测量时序：decode 走势 <span class="sub" id="timeline-sub"></span></h2>
+      <div class="filter-row">
+        <label for="filter-group">组合过滤（作用于时序图与明细表）</label>
+        <select id="filter-group"></select>
+      </div>
+      <div id="chart-timeline"></div>
+      <div class="legend" id="legend-timeline"></div>
+    </div>
+    <div class="card">
+      <h2>VRAM 净占用 <span class="sub">net = peak − idle（trial 自身增量）</span></h2>
+      <div id="chart-vram"></div>
+    </div>
+  </section>
+  <section id="sec-groups">
+    <div class="card">
+      <h2>参数组合汇总</h2>
+      <div class="table-wrap"><table id="tbl-groups"></table></div>
+    </div>
+  </section>
+  <section id="sec-events">
+    <div class="card">
+      <h2>事件明细 <span class="sub" id="events-sub"></span></h2>
+      <div class="table-wrap"><table id="tbl-events"></table></div>
+    </div>
+  </section>
+  <footer id="footer"></footer>
+</main>
+<div id="tooltip" role="tooltip" hidden></div>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+'use strict';
+const D = JSON.parse(document.getElementById('data').textContent);
+const rootEl = document.documentElement;
+const tip = document.getElementById('tooltip');
+const $ = (s) => document.querySelector(s);
+const SVGNS = 'http://www.w3.org/2000/svg';
+
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else if (k === 'html') n.innerHTML = v; // only for trusted static markup
+    else n.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) n.append(k.nodeType ? k : document.createTextNode(String(k)));
+  return n;
+}
+function svgEl(tag, attrs) {
+  const n = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+  return n;
+}
+function slotColor(slot) { return slot < 8 ? `var(--s${slot + 1})` : 'var(--other)'; }
+const fmt = (x, d) => (x == null ? '—' : Number(x).toFixed(d == null ? 1 : d));
+const fmtInt = (x) => (x == null ? '—' : Number(x).toLocaleString('en-US'));
+const pct = (x) => (x == null ? '—' : (x > 0 ? '+' : '') + x.toFixed(1) + '%');
+function verdictBadge(v) {
+  const map = {
+    win: ['win', '▲ 优'], loss: ['loss', '▼ 劣'], tie: ['tie', '● 平'],
+    unknown: ['unknown', '? 样本不足'], missing: ['missing', '— 缺数据'],
+  };
+  const [cls, text] = map[v] || ['unknown', v];
+  return el('span', { class: 'badge ' + cls, text });
+}
+function outcomeBadge(o) {
+  const map = { ok: ['ok', '● 有效'], oom: ['oom', '✕ OOM'], fail: ['fail', '✕ 失败'], pruned: ['pruned', '− 剪枝'] };
+  const [cls, text] = map[o] || ['unknown', o];
+  return el('span', { class: 'badge ' + cls, text });
+}
+
+/* ---- theme toggle ---- */
+function effectiveTheme() {
+  return rootEl.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+}
+function syncThemeBtn() {
+  $('#theme-toggle').textContent = effectiveTheme() === 'dark' ? '浅色' : '深色';
+}
+const savedTheme = localStorage.getItem('relama-report-theme');
+if (savedTheme === 'dark' || savedTheme === 'light') rootEl.dataset.theme = savedTheme;
+$('#theme-toggle').addEventListener('click', () => {
+  const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
+  rootEl.dataset.theme = next;
+  localStorage.setItem('relama-report-theme', next);
+  syncThemeBtn();
+});
+syncThemeBtn();
+
+/* ---- tooltip ---- */
+function showTip(title, rows, x, y) {
+  tip.replaceChildren();
+  tip.append(el('div', { class: 'tip-title', text: title }));
+  for (const r of rows) {
+    const line = el('div', { class: 'tip-row' });
+    if (r.color) line.append(el('span', { class: 'line-key', style: `background:${r.color}` }));
+    if (r.label) line.append(el('span', { class: 'tip-label', text: r.label }));
+    if (r.value != null) line.append(el('span', { class: 'tip-value', text: r.value }));
+    tip.append(line);
+  }
+  tip.hidden = false;
+  moveTip(x, y);
+}
+function moveTip(x, y) {
+  const pad = 14;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let px = x + pad, py = y + pad;
+  if (px + w > innerWidth - 8) px = x - w - pad;
+  if (py + h > innerHeight - 8) py = y - h - pad;
+  tip.style.left = Math.max(4, px) + 'px';
+  tip.style.top = Math.max(4, py) + 'px';
+}
+function hideTip() { tip.hidden = true; }
+function bindTip(node, build, ariaLabel) {
+  if (ariaLabel) node.setAttribute('aria-label', ariaLabel);
+  node.addEventListener('pointerenter', (e) => showTip(build().title, build().rows, e.clientX, e.clientY));
+  node.addEventListener('pointermove', (e) => moveTip(e.clientX, e.clientY));
+  node.addEventListener('pointerleave', hideTip);
+  node.addEventListener('focus', () => {
+    const r = node.getBoundingClientRect();
+    const b = build();
+    showTip(b.title, b.rows, r.left + r.width / 2, r.bottom);
+  });
+  node.addEventListener('blur', hideTip);
+}
+
+/* ---- header ---- */
+$('#hdr-model').textContent = D.meta.model;
+{
+  const m = D.meta;
+  const parts = [`生成 ${m.generated} (UTC)`, `配置 ${m.config}`, `${m.n_events} 条 trial 事件 · ${m.n_groups} 个参数组 · ${m.n_runs} 次 tune run`];
+  if (m.gpu_total_mib) parts.push(`GPU ${fmtInt(m.gpu_total_mib)} MiB`);
+  $('#hdr-meta').textContent = parts.join(' · ');
+}
+
+/* ---- hero + tiles ---- */
+function renderHero() {
+  const box = $('#hero');
+  box.replaceChildren();
+  const c = D.compare;
+  const groups = D.groups;
+  if (!groups.length) {
+    box.append(el('div', { class: 'empty', text: '档案为空：没有该模型的 tune Trial 事件。跑一次 `relama tune` 或产生一次带测量的加载后再生成报告。' }));
+    return;
+  }
+  const best = c ? groups.find((g) => g.label === c.best.label) : groups.reduce((a, b) => ((b.decode ?? -1) > (a.decode ?? -1) ? b : a));
+  if (!best) return;
+  const row = el('div', { class: 'hero-row' });
+  row.append(el('span', { class: 'hero-value', text: fmt(best.decode) }));
+  row.append(el('span', { class: 'hero-unit', text: 't/s · 加权池化 decode' }));
+  if (c && c.best.decode != null && c.base.decode != null && c.base.decode > 0) {
+    const d = (c.best.decode - c.base.decode) / c.base.decode * 100;
+    const cls = d > 0.05 ? 'up' : d < -0.05 ? 'down' : 'flat';
+    const icon = d > 0.05 ? '▲' : d < -0.05 ? '▼' : '●';
+    row.append(el('span', { class: 'hero-delta ' + cls, text: `${icon} ${pct(d)}` }));
+  }
+  box.append(row);
+  const sub = el('p', { class: 'hero-sub' });
+  if (c) {
+    const runner = c.best_is_runner_up ? '（当前配置即档案最优，对比对象为次优）' : '';
+    sub.append(
+      document.createTextNode('最优组合 '), el('b', { text: c.best.label }),
+      document.createTextNode(` ${runner} · 对比基线 `), el('b', { text: c.base.label }),
+      document.createTextNode(`（${c.base.is_current ? '当前配置' : '样本最多的组合'}）`),
+    );
+    if (c.best.decode != null && c.base.decode != null) {
+      sub.append(document.createTextNode(` · CI95 [${fmt(c.best.decode - c.best.ci)}, ${fmt(c.best.decode + c.best.ci)}] vs [${fmt(c.base.decode - c.base.ci)}, ${fmt(c.base.decode + c.base.ci)}]`));
+    }
+    sub.append(document.createTextNode(' · 判定 '));
+    sub.append(verdictBadge(c.verdict));
+  } else {
+    sub.textContent = '仅一个参数组有测量数据，无可对比对象。';
+  }
+  box.append(sub);
+}
+function renderTiles() {
+  const box = $('#tiles');
+  box.replaceChildren();
+  const m = D.meta;
+  const tiles = [];
+  tiles.push(['有效样本', fmtInt(m.n_ok), `共 ${m.n_events} 条事件`]);
+  tiles.push(['参数组', String(m.n_groups), '按参数指纹分组']);
+  const c = D.compare;
+  const vTile = el('div', { class: 'tile' });
+  vTile.append(el('div', { class: 't-label', text: '统计判定' }));
+  vTile.append(el('div', { class: 't-value' }, verdictBadge(c ? c.verdict : 'unknown')));
+  vTile.append(el('div', { class: 't-note', text: c ? `${c.base.label} vs ${c.best.label}` : '无可对比' }));
+  tiles.push([null, vTile]);
+  const best = c ? D.groups.find((g) => g.label === c.best.label) : null;
+  const vram = best && best.net != null ? `${fmtInt(best.net)} MiB` : '无数据';
+  tiles.push(['VRAM 净占用（最优组）', vram, best ? best.label : '']);
+  const lastRun = D.runs[0];
+  tiles.push(['最近 tune run', lastRun ? (lastRun.date || '—') : '无', lastRun && lastRun.best_decode != null ? `best ${fmt(lastRun.best_decode)} t/s` : '']);
+  const range = m.has_timestamps && D.dates.length ? (D.dates.length > 1 ? `${D.dates[0]} → ${D.dates[D.dates.length - 1]}` : D.dates[0]) : '无时间戳';
+  tiles.push(['数据日期范围', range, m.has_timestamps ? '' : '按测量顺序排列']);
+  for (const t of tiles) {
+    if (t[0] == null) { box.append(t[1]); continue; }
+    const tile = el('div', { class: 'tile' });
+    tile.append(el('div', { class: 't-label', text: t[0] }));
+    tile.append(el('div', { class: 't-value', text: t[1] }));
+    if (t[2]) tile.append(el('div', { class: 't-note', text: t[2] }));
+    box.append(tile);
+  }
+}
+
+/* ---- sortable tables ---- */
+function makeSortable(table) {
+  const ths = [...table.querySelectorAll('th[data-sort]')];
+  ths.forEach((th) => {
+    const colIdx = [...th.parentElement.children].indexOf(th);
+    th.addEventListener('click', () => {
+      const desc = th.dataset.desc === '1';
+      ths.forEach((o) => { delete o.dataset.desc; o.querySelector('.arrow')?.remove(); });
+      th.dataset.desc = desc ? '' : '1';
+      th.append(el('span', { class: 'arrow', text: desc ? '▲' : '▼' }));
+      const tbody = table.querySelector('tbody');
+      const rows = [...tbody.querySelectorAll('tr')];
+      rows.sort((a, b) => {
+        const ca = a.children[colIdx], cb = b.children[colIdx];
+        const av = ca?.dataset.v ?? ca?.textContent ?? '';
+        const bv = cb?.dataset.v ?? cb?.textContent ?? '';
+        const an = parseFloat(av), bn = parseFloat(bv);
+        const cmp = !isNaN(an) && !isNaN(bn) ? an - bn : String(av).localeCompare(String(bv));
+        return desc ? -cmp : cmp;
+      });
+      rows.forEach((r) => tbody.append(r));
+    });
+  });
+}
+function th(table, label, opts = {}) {
+  const t = el('th', { class: opts.num ? 'num' : '', ...(opts.sort ? { 'data-sort': '1' } : {}) }, label);
+  table.querySelector('thead').append(t);
+}
+function td(row, content, opts = {}) {
+  const c = el('td', { class: opts.cls || '' });
+  if (opts.v != null) c.dataset.v = opts.v;
+  if (content.nodeType) c.append(content); else c.textContent = content;
+  row.append(c);
+}
+
+/* ---- per-case comparison table ---- */
+function renderCasesTable() {
+  const box = $('#cases-body');
+  box.replaceChildren();
+  const c = D.compare;
+  if (!c || !c.cases.length) {
+    box.append(el('div', { class: 'empty', text: '没有可对照的场景数据：档案事件缺少 per-case 明细（或只有一个参数组）。' }));
+    $('#cases-sub').textContent = '';
+    return;
+  }
+  $('#cases-sub').textContent = `${c.base.label} → ${c.best.label}${c.best_is_runner_up ? '（次优）' : ''} · ${c.cases.length} 个场景 · Δ = 最优相对基线`;
+  const table = el('table');
+  const head = el('thead');
+  head.append(el('tr'));
+  table.append(head);
+  const cols = [
+    ['场景', false], ['权重', true],
+    ['基线 t/s', true], ['基线 ±CI', true], ['基线 n', true],
+    ['最优 t/s', true], ['最优 ±CI', true], ['最优 n', true],
+    ['Δ%', true], ['pf 基', true], ['pf 最', true], ['判定', false],
+  ];
+  for (const [label, sortable] of cols) th(table, label, { sort: sortable, num: sortable || label !== '场景' && label !== '判定' });
+  const tbody = el('tbody');
+  table.append(tbody);
+  for (const k of c.cases) {
+    const row = el('tr');
+    td(row, el('span', {}, el('span', { text: k.name }), el('span', { class: 'sub', text: ` · w=${k.weight}` })));
+    td(row, k.weight, { cls: 'num', v: k.weight });
+    td(row, k.base ? fmt(k.base.decode) : '—', { cls: 'num', v: k.base?.decode });
+    td(row, k.base ? '±' + fmt(k.base.ci, 2) : '—', { cls: 'num', v: k.base?.ci });
+    td(row, k.base ? k.base.n : '—', { cls: 'num', v: k.base?.n });
+    td(row, k.best ? fmt(k.best.decode) : '—', { cls: 'num', v: k.best?.decode });
+    td(row, k.best ? '±' + fmt(k.best.ci, 2) : '—', { cls: 'num', v: k.best?.ci });
+    td(row, k.best ? k.best.n : '—', { cls: 'num', v: k.best?.n });
+    const dcls = k.delta_pct == null ? '' : k.delta_pct > 0 ? 'num pos' : k.delta_pct < 0 ? 'num neg' : 'num';
+    td(row, pct(k.delta_pct), { cls: dcls, v: k.delta_pct });
+    td(row, k.base?.prefill != null ? fmtInt(k.base.prefill) : '—', { cls: 'num', v: k.base?.prefill });
+    td(row, k.best?.prefill != null ? fmtInt(k.best.prefill) : '—', { cls: 'num', v: k.best?.prefill });
+    td(row, verdictBadge(k.verdict));
+    tbody.append(row);
+  }
+  box.append(el('div', { class: 'table-wrap' }, table));
+  makeSortable(table);
+}
+
+/* ---- dumbbell chart (per-case base vs best) ---- */
+function renderDumbbell() {
+  const box = $('#chart-dumbbell');
+  const legend = $('#legend-dumbbell');
+  box.replaceChildren();
+  legend.replaceChildren();
+  const c = D.compare;
+  if (!c || !c.cases.length) {
+    box.append(el('div', { class: 'empty', text: '没有场景级数据可画。' }));
+    return;
+  }
+  // x domain from all values ± CI
+  let lo = Infinity, hi = -Infinity;
+  for (const k of c.cases) {
+    for (const side of [k.base, k.best]) {
+      if (!side) continue;
+      lo = Math.min(lo, side.decode - side.ci);
+      hi = Math.max(hi, side.decode + side.ci);
+    }
+  }
+  const pad = Math.max(2, (hi - lo) * 0.08);
+  lo = Math.floor((lo - pad) / 5) * 5;
+  hi = Math.ceil((hi + pad) / 5) * 5;
+  const step = hi - lo > 40 ? 10 : hi - lo > 16 ? 5 : 2;
+  const W = 920, gutterL = 132, gutterR = 64, rowH = 34, top = 8, axisH = 30;
+  const H = top + c.cases.length * rowH + axisH;
+  const x = (v) => gutterL + ((v - lo) / (hi - lo)) * (W - gutterL - gutterR);
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `各场景 decode 对比：基线 ${c.base.label} 与最优 ${c.best.label}` });
+  // gridlines + ticks
+  for (let t = lo; t <= hi + 1e-9; t += step) {
+    svg.append(svgEl('line', { class: 'grid-line', x1: x(t), y1: top, x2: x(t), y2: H - axisH }));
+    const tick = svgEl('text', { class: 'tick', x: x(t), y: H - axisH + 16, 'text-anchor': 'middle' });
+    tick.textContent = String(t);
+    svg.append(tick);
+  }
+  svg.append(svgEl('line', { class: 'axis-line', x1: gutterL, y1: H - axisH, x2: W - gutterR + 20, y2: H - axisH }));
+  const unit = svgEl('text', { class: 'tick', x: W - gutterR + 26, y: H - axisH + 16 });
+  unit.textContent = 't/s';
+  svg.append(unit);
+  c.cases.forEach((k, i) => {
+    const cy = top + i * rowH + rowH / 2;
+    const label = svgEl('text', { class: 'case-label', x: gutterL - 10, y: cy + 4, 'text-anchor': 'end' });
+    label.textContent = k.name;
+    svg.append(label);
+    const yb = c.base.slot, ys = c.best.slot;
+    // connector
+    if (k.base && k.best) {
+      svg.append(svgEl('line', { class: 'connector', x1: x(k.base.decode), y1: cy, x2: x(k.best.decode), y2: cy }));
+    }
+    const drawSide = (side, slot, isBest) => {
+      if (!side) return;
+      const g = svgEl('g', { class: 'mark' });
+      // CI whisker with end caps
+      const w = svgEl('g');
+      w.append(svgEl('line', { class: 'whisker', style: `stroke:${slotColor(slot)}`, x1: x(side.decode - side.ci), y1: cy, x2: x(side.decode + side.ci), y2: cy }));
+      for (const ex of [x(side.decode - side.ci), x(side.decode + side.ci)]) {
+        w.append(svgEl('line', { class: 'whisker', style: `stroke:${slotColor(slot)}`, x1: ex, y1: cy - 5, x2: ex, y2: cy + 5 }));
+      }
+      g.append(w);
+      const dot = svgEl('circle', { class: 'dot', style: `fill:${slotColor(slot)}`, cx: x(side.decode), cy, r: 5 });
+      g.append(dot);
+      const hit = svgEl('circle', { class: 'hit', cx: x(side.decode), cy, r: 13, tabindex: 0 });
+      const title = `${fmt(side.decode)} t/s`;
+      const rows = [
+        { color: slotColor(slot), label: isBest ? '最优' : '基线', value: isBest ? c.best.label : c.base.label },
+        { label: 'n', value: String(side.n) },
+        { label: 'CI95', value: `±${fmt(side.ci, 2)}` },
+        { label: 'Δ vs 对方', value: k.delta_pct == null ? '—' : isBest ? pct(k.delta_pct) : pct(-k.delta_pct / (1 + k.delta_pct / 100)) },
+      ];
+      bindTip(hit, () => ({ title, rows }), `${k.name} ${isBest ? '最优' : '基线'} ${fmt(side.decode)} t/s，n=${side.n}`);
+      g.append(hit);
+      if (isBest) {
+        const nearRight = x(side.decode) > W - gutterR - 30;
+        const vl = svgEl('text', { class: 'value-label', x: nearRight ? x(side.decode) - 10 : x(side.decode) + 10, y: cy - 9, 'text-anchor': nearRight ? 'end' : 'start' });
+        vl.textContent = fmt(side.decode);
+        g.append(vl);
+      }
+      svg.append(g);
+    };
+    drawSide(k.base, yb, false);
+    drawSide(k.best, ys, true);
+  });
+  box.append(svg);
+  const key = (slot, label) => {
+    const k = el('span', { class: 'key' });
+    k.append(el('span', { class: 'key-dot', style: `background:${slotColor(slot)}` }));
+    k.append(el('span', { text: label }));
+    return k;
+  };
+  legend.append(key(c.base.slot, `基线 ${c.base.label}`));
+  legend.append(key(c.best.slot, `最优 ${c.best.label}`));
+  legend.append(el('span', { class: 'key', text: '误差线 = 95% CI · 悬停/聚焦查看数值' }));
+}
+
+/* ---- timeline chart ---- */
+let filterSlot = null; // null = all
+function renderTimeline() {
+  const box = $('#chart-timeline');
+  const legend = $('#legend-timeline');
+  box.replaceChildren();
+  legend.replaceChildren();
+  const pts = D.events.filter((e) => e.decode != null && e.outcome === 'ok' && (filterSlot == null || e.slot === filterSlot));
+  if (!pts.length) {
+    box.append(el('div', { class: 'empty', text: filterSlot != null ? '该组合没有有效测量。' : '档案中没有带 decode 读数的有效 trial。' }));
+    return;
+  }
+  let lo = Infinity, hi = -Infinity;
+  for (const p of pts) { lo = Math.min(lo, p.decode); hi = Math.max(hi, p.decode); }
+  const padY = Math.max(1, (hi - lo) * 0.15);
+  lo = Math.floor((lo - padY) / 5) * 5;
+  hi = Math.ceil((hi + padY) / 5) * 5;
+  const stepY = hi - lo > 40 ? 10 : hi - lo > 16 ? 5 : 2;
+  const W = 920, gutterL = 48, gutterR = 16, top = 10, axisH = 30;
+  const H = 300;
+  const n = pts.length;
+  const x = (i) => (n === 1 ? (W - gutterL - gutterR) / 2 + gutterL : gutterL + (i / (n - 1)) * (W - gutterL - gutterR));
+  const y = (v) => top + (1 - (v - lo) / (hi - lo)) * (H - top - axisH);
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `decode 测量时序，${n} 个有效点` });
+  for (let t = lo; t <= hi + 1e-9; t += stepY) {
+    svg.append(svgEl('line', { class: 'grid-line', x1: gutterL, y1: y(t), x2: W - gutterR, y2: y(t) }));
+    const tick = svgEl('text', { class: 'tick', x: gutterL - 8, y: y(t) + 4, 'text-anchor': 'end' });
+    tick.textContent = String(t);
+    svg.append(tick);
+  }
+  svg.append(svgEl('line', { class: 'axis-line', x1: gutterL, y1: H - axisH, x2: W - gutterR, y2: H - axisH }));
+  // x tick labels: date if timestamps else #idx, thinned to ≤10 labels.
+  // When every event sits on one date the repeated date carries no
+  // information — show the UTC time-of-day instead.
+  const oneDay = D.events.length > 0 && D.events.every((e) => e.date === D.events[0].date);
+  const tickLabel = (p) => {
+    if (!D.meta.has_timestamps) return `#${p.idx}`;
+    if (oneDay && p.at > 0) {
+      const d = new Date(p.at * 1000);
+      return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+    }
+    return (p.date || '').slice(5);
+  };
+  const every = Math.max(1, Math.ceil(n / 10));
+  pts.forEach((p, i) => {
+    if (i % every !== 0 && i !== n - 1) return;
+    const tick = svgEl('text', { class: 'tick', x: x(i), y: H - axisH + 16, 'text-anchor': 'middle' });
+    tick.textContent = tickLabel(p);
+    svg.append(tick);
+  });
+  // connectors per group (chronological)
+  const bySlot = new Map();
+  pts.forEach((p, i) => {
+    if (!bySlot.has(p.slot)) bySlot.set(p.slot, []);
+    bySlot.get(p.slot).push({ p, i });
+  });
+  for (const [slot, arr] of bySlot) {
+    if (arr.length < 2) continue;
+    let d = '';
+    arr.forEach(({ p, i }, j) => { d += `${j === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(p.decode).toFixed(1)} `; });
+    svg.append(svgEl('path', { d: d.trim(), fill: 'none', class: 'connector', style: `stroke:${slotColor(slot)};opacity:0.5` }));
+  }
+  // dots (on top of connectors)
+  pts.forEach((p, i) => {
+    const g = svgEl('g', { class: 'mark' });
+    g.append(svgEl('circle', { class: 'dot', style: `fill:${slotColor(p.slot)}`, cx: x(i), cy: y(p.decode), r: 4.5 }));
+    const hit = svgEl('circle', { class: 'hit', cx: x(i), cy: y(p.decode), r: 12, tabindex: 0 });
+    const when = D.meta.has_timestamps ? (p.date || '—') : `#${p.idx}`;
+    const rows = [
+      { color: slotColor(p.slot), label: '组合', value: p.label },
+      { label: when.startsWith('#') ? '序号' : '日期', value: when },
+      { label: 'prefill', value: p.prefill != null ? fmtInt(p.prefill) + ' t/s' : '—' },
+      { label: '加载', value: p.load_secs != null ? fmt(p.load_secs) + ' s' : '—' },
+    ];
+    if (p.note) rows.push({ label: '备注', value: p.note });
+    bindTip(hit, () => ({ title: `${fmt(p.decode)} t/s`, rows }), `${p.label} decode ${fmt(p.decode)} t/s，${when}`);
+    g.append(hit);
+    svg.append(g);
+  });
+  box.append(svg);
+  if (filterSlot == null) {
+    const used = [...bySlot.keys()].sort((a, b) => a - b);
+    const shown = used.filter((s) => s < 8);
+    for (const s of shown) {
+      const g = D.groups.find((gg) => gg.slot === s);
+      const k = el('span', { class: 'key' });
+      k.append(el('span', { class: 'key-line', style: `background:${slotColor(s)}` }));
+      k.append(el('span', { text: g ? g.label : `slot ${s}` }));
+      legend.append(k);
+    }
+    if (used.some((s) => s >= 8)) {
+      const k = el('span', { class: 'key' });
+      k.append(el('span', { class: 'key-line', style: 'background:var(--other)' }));
+      k.append(el('span', { text: `其他 ${used.filter((s) => s >= 8).length} 组` }));
+      legend.append(k);
+    }
+    legend.append(
+      el('span', {
+        class: 'key',
+        text:
+          '横轴 = 测量顺序' +
+          (D.meta.has_timestamps ? (oneDay ? '（同日，标签为 UTC 时刻）' : '（标签为日期）') : '（档案无时间戳）'),
+      }),
+    );
+  }
+}
+
+/* ---- VRAM horizontal bars ---- */
+function renderVram() {
+  const box = $('#chart-vram');
+  box.replaceChildren();
+  const withNet = D.groups.filter((g) => g.net != null);
+  if (!withNet.length) {
+    box.append(el('div', { class: 'empty', text: '档案中没有 VRAM 读数（peak/idle 未记录）。tune 的 trial 会记录显存；手动 A/B 脚本通常不采显存。' }));
+    return;
+  }
+  const gpu = D.meta.gpu_total_mib;
+  let hi = Math.max(...withNet.map((g) => g.net));
+  if (gpu) hi = Math.max(hi, gpu);
+  hi = Math.ceil(hi / 1000) * 1000;
+  const W = 920, gutterL = 150, gutterR = 90, rowH = 32, top = 14, axisH = 26;
+  const H = top + withNet.length * rowH + axisH;
+  const x = (v) => gutterL + (v / hi) * (W - gutterL - gutterR);
+  const barH = 18;
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'VRAM 净占用对比' });
+  const step = hi > 8000 ? 2000 : 500;
+  for (let t = 0; t <= hi + 1e-9; t += step) {
+    svg.append(svgEl('line', { class: 'grid-line', x1: x(t), y1: top, x2: x(t), y2: H - axisH }));
+    const tick = svgEl('text', { class: 'tick', x: x(t), y: H - axisH + 16, 'text-anchor': 'middle' });
+    tick.textContent = t === 0 ? '0' : `${t / 1000}k`;
+    svg.append(tick);
+  }
+  svg.append(svgEl('line', { class: 'axis-line', x1: gutterL, y1: H - axisH, x2: x(hi), y2: H - axisH }));
+  if (gpu) {
+    svg.append(svgEl('line', { class: 'ref-line', x1: x(gpu), y1: top - 4, x2: x(gpu), y2: H - axisH }));
+    const rl = svgEl('text', { class: 'ref-label', x: x(gpu) - 6, y: top - 6, 'text-anchor': 'end' });
+    rl.textContent = `显存上限 ${fmtInt(gpu)} MiB`;
+    svg.append(rl);
+  }
+  withNet.forEach((g, i) => {
+    const cy = top + i * rowH + rowH / 2;
+    const label = svgEl('text', { class: 'case-label', x: gutterL - 10, y: cy + 4, 'text-anchor': 'end' });
+    label.textContent = g.label + (g.is_current ? '（当前）' : '');
+    svg.append(label);
+    // bar with 4px rounded data end (right), square baseline (left)
+    const x0 = gutterL, x1 = Math.max(x0 + 2, x(g.net));
+    const r = 4;
+    const d = `M${x0},${cy - barH / 2} H${x1 - r} Q${x1},${cy - barH / 2} ${x1},${cy - barH / 2 + r} V${cy + barH / 2 - r} Q${x1},${cy + barH / 2} ${x1 - r},${cy + barH / 2} H${x0} Z`;
+    const gEl = svgEl('g', { class: 'mark' });
+    gEl.append(svgEl('path', { class: 'bar', d, style: `fill:${slotColor(g.slot)}` }));
+    const hit = svgEl('rect', { class: 'hit', x: x0, y: cy - barH / 2 - 3, width: Math.max(x1 - x0, 24), height: barH + 6, tabindex: 0 });
+    const rows = [
+      { color: slotColor(g.slot), label: '净占用', value: `${fmtInt(g.net)} MiB` },
+      { label: 'peak', value: g.peak != null ? fmtInt(g.peak) + ' MiB' : '—' },
+      { label: 'idle', value: g.idle != null ? fmtInt(g.idle) + ' MiB' : '—' },
+    ];
+    bindTip(hit, () => ({ title: `${fmtInt(g.net)} MiB`, rows }), `${g.label} 净占用 ${fmtInt(g.net)} MiB`);
+    gEl.append(hit);
+    const vl = svgEl('text', { class: 'bar-label', x: x1 + 8, y: cy + 4 });
+    vl.textContent = `${fmtInt(g.net)} MiB`;
+    gEl.append(vl);
+    svg.append(gEl);
+  });
+  box.append(svg);
+}
+
+/* ---- groups table ---- */
+function renderGroupsTable() {
+  const table = $('#tbl-groups');
+  table.replaceChildren();
+  if (!D.groups.length) {
+    const tbody = el('tbody');
+    const tr = el('tr');
+    tr.append(el('td', { colspan: 11, text: '无数据' }));
+    tbody.append(tr);
+    table.append(tbody);
+    return;
+  }
+  const head = el('thead');
+  const tr = el('tr');
+  head.append(tr);
+  table.append(head);
+  const cols = [
+    ['组合', false], ['事件', true], ['有效', true],
+    ['decode t/s', true], ['±CI', true], ['n', true],
+    ['prefill t/s', true], ['峰值 MiB', true], ['净占用 MiB', true],
+    ['质量', true], ['日期', false],
+  ];
+  for (const [label, sortable] of cols) th(table, label, { sort: sortable, num: !['组合', '日期'].includes(label) });
+  const tbody = el('tbody');
+  table.append(tbody);
+  for (const g of D.groups) {
+    const row = el('tr');
+    const nameCell = el('span', {}, el('span', { class: 'swatch', style: `background:${slotColor(g.slot)}` }), document.createTextNode(g.label));
+    if (g.is_current) nameCell.append(el('span', { class: 'cur-chip', text: '当前' }));
+    td(row, nameCell);
+    td(row, g.n_events, { cls: 'num', v: g.n_events });
+    td(row, g.n_ok, { cls: 'num', v: g.n_ok });
+    td(row, fmt(g.decode), { cls: 'num', v: g.decode });
+    td(row, g.n >= 2 ? '±' + fmt(g.ci, 2) : '—', { cls: 'num', v: g.n >= 2 ? g.ci : null });
+    td(row, g.n, { cls: 'num', v: g.n });
+    td(row, g.prefill != null ? fmt(g.prefill) : '—', { cls: 'num', v: g.prefill });
+    td(row, g.peak != null ? fmtInt(g.peak) : '—', { cls: 'num', v: g.peak });
+    td(row, g.net != null ? fmtInt(g.net) : '—', { cls: 'num', v: g.net });
+    td(row, g.quality != null ? fmt(g.quality, 2) : '—', { cls: 'num', v: g.quality });
+    td(row, g.dates.length ? g.dates.join(', ') : '—');
+    tbody.append(row);
+  }
+  makeSortable(table);
+}
+
+/* ---- events table ---- */
+function renderEventsTable() {
+  const table = $('#tbl-events');
+  table.replaceChildren();
+  const head = el('thead');
+  const tr = el('tr');
+  head.append(tr);
+  table.append(head);
+  const cols = [
+    ['#', true], ['日期/序号', true], ['组合', false], ['结果', false],
+    ['decode t/s', true], ['prefill t/s', true], ['加载 s', true], ['峰值 MiB', true], ['备注', false],
+  ];
+  for (const [label, sortable] of cols) th(table, label, { sort: sortable, num: ['#', 'decode t/s', 'prefill t/s', '加载 s', '峰值 MiB'].includes(label) });
+  const tbody = el('tbody');
+  table.append(tbody);
+  const events = D.events.filter((e) => filterSlot == null || e.slot === filterSlot);
+  $('#events-sub').textContent = filterSlot != null
+    ? `已过滤：${D.groups.find((g) => g.slot === filterSlot)?.label ?? `slot ${filterSlot}`}`
+    : `${D.events.length} 条事件`;
+  if (!events.length) {
+    tbody.append(el('tr'), el('td', { colspan: 9, text: '无数据' }));
+    return;
+  }
+  for (const e of events) {
+    const row = el('tr');
+    td(row, e.idx, { cls: 'num', v: e.idx });
+    const when = D.meta.has_timestamps ? (e.date || '—') : `#${e.idx}`;
+    td(row, when, { v: e.at || e.idx });
+    td(row, el('span', {}, el('span', { class: 'swatch', style: `background:${slotColor(e.slot)}` }), document.createTextNode(e.label)));
+    td(row, outcomeBadge(e.outcome));
+    td(row, fmt(e.decode), { cls: 'num', v: e.decode });
+    td(row, e.prefill != null ? fmt(e.prefill) : '—', { cls: 'num', v: e.prefill });
+    td(row, e.load_secs != null ? fmt(e.load_secs) : '—', { cls: 'num', v: e.load_secs });
+    td(row, e.peak != null ? fmtInt(e.peak) : '—', { cls: 'num', v: e.peak });
+    td(row, e.note || '');
+    tbody.append(row);
+  }
+  makeSortable(table);
+}
+
+/* ---- filter row ---- */
+function renderFilter() {
+  const sel = $('#filter-group');
+  sel.replaceChildren();
+  sel.append(el('option', { value: '' }, `全部组合（${D.events.length} 事件）`));
+  for (const g of D.groups) {
+    sel.append(el('option', { value: String(g.slot) }, `${g.label} · ${g.n_events} 事件`));
+  }
+  sel.addEventListener('change', () => {
+    filterSlot = sel.value === '' ? null : Number(sel.value);
+    renderTimeline();
+    renderEventsTable();
+  });
+}
+
+/* ---- footer ---- */
+function renderFooter() {
+  const f = $('#footer');
+  f.replaceChildren();
+  f.append(
+    document.createTextNode('判定规则：95% CI 不重叠才算方向成立（每侧 n≥2，否则记「样本不足」）；同一方向跨 ≥2 个日期复现才算稳固。'),
+    el('br'),
+    document.createTextNode(`数据源：relama-archive.jsonl（trial 事件 ${D.meta.n_events} 条）+ relama-tuner.json（tune run ${D.meta.n_runs} 次）。`),
+    el('br'),
+    document.createTextNode(`由 \`relama report\` 生成 · ${D.meta.generated} UTC · 配置 ${D.meta.config}${D.meta.model_path ? ' · 模型 ' + D.meta.model_path : ''} · 单文件离线可用，无外部请求。`),
+  );
+}
+
+renderHero();
+renderTiles();
+renderCasesTable();
+renderDumbbell();
+renderFilter();
+renderTimeline();
+renderVram();
+renderGroupsTable();
+renderEventsTable();
+renderFooter();
+</script>
+</body>
+</html>
