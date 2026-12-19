@@ -50,8 +50,23 @@ pub enum Outcome {
     Pruned,
 }
 
+/// Per-case breakdown of a trial's suite measurement (one entry per scored case).
+/// Lets later rounds compare case-by-case across days instead of only the pooled
+/// decode number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaseMeasured {
+    pub name: String,
+    /// Weight this case carried in the pooled decode (0 = excluded from the score)
+    pub weight: f64,
+    pub decode_tps: f64,
+    pub decode_sd: f64,
+    pub decode_n: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tps: Option<f64>,
+}
+
 /// Measured values of the event; None where the source couldn't measure
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Measured {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_vram_mib: Option<u64>,
@@ -61,6 +76,13 @@ pub struct Measured {
     pub decode_tps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_tps: Option<f64>,
+    /// Ambient GPU memory used before the trial's process spawned; `peak − idle`
+    /// is the incremental footprint of the trial itself
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_vram_mib: Option<u64>,
+    /// Per-case decode breakdown (empty for pre-per-case events and load events)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_case: Vec<CaseMeasured>,
     /// Canary token consistency vs the baseline outputs (0..1; P4 quality layer).
     /// None = not measured (pruned trials, canary failure, or pre-P4 events)
     #[serde(default, skip_serializing_if = "Option::is_none")]

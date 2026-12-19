@@ -1,0 +1,70 @@
+{
+  "notes": [
+    "Distribution-driven example suite for `relama tune --suite`, derived from the 2026-12-19 A/B rounds (interleaved / targeted / 96K / anchors) on the qwen4 box. It encodes context scale and generation shape, not corpus identity. Edit the weights for your own traffic before trusting a ranking.",
+    "Traffic distribution behind the weights (4703 real requests, 2026-12-19): <32K context 11.8%, 32-64K 40.4%, 64-128K 47.8%; p50 = 64022 tokens; dominant shape = 32K+ context with <300-token output (39.8%); output >1K tokens 27.9%.",
+    "Case weights are traffic-share x10 (they sum to 10.0; only relative values matter): the three sub-32K cases split the 11.8% bucket (0.5/0.4/0.3); ctx32k carries the 40.4% bucket as 4.0; the 64-128K bucket splits 2.4/1.4/1.0 - short generation gets the largest share because 32K+ short-output is the dominant shape, ctx96k is the bucket tail. Starting point, not calibrated.",
+    "Long-case record counts were measured against the box tokenizer on 2026-12-20 (/tokenize, synthetic filler only): 93 records = 2988 tok, 949 = 31988, 1843 = 63980, 2730 = 95812 - all within +/-0.4% of the 3K/32K/64K/96K targets. Marginal cost is ~33.4 tok/record at small record indices, rising to ~35.3 once indices reach 4 digits.",
+    "The A/B rounds' a/b content variants are NOT reproducible with this suite: build_long's filler text is fixed, so two same-scale long cases would measure the same thing. One ctx64k plus ctx64k_longgen covers the two 64K shapes; content sensitivity is left to --confirm (interleaved re-measurement) and the per-case metrics.",
+    "Anchor placement: prefill_anchor sits on ctx32k (~25s prefill at the box's ~1300 tok/s) instead of ctx96k (~74s), because prefill rankings agreed across 32K/64K/96K in both A/B rounds, so the cheaper anchor loses little signal. quick_anchor sits on short_qa (~3s) to keep the pruning gate cheap; the tradeoff is that the gate only sees short-context decode.",
+    "n_ctx budget: ctx96k prompt ~95812 tok + 400 generated = ~96212 < 131072 (headroom ~34.9k). If a deployment runs a smaller n_ctx (e.g. 100000 or 98304), shrink ctx96k's records - the case would otherwise fail to fit and error the trial.",
+    "Timeouts cover both the box's current prefill speeds (~1240-1390 tok/s measured 2026-12-19) and the slow regime (~50-70 tok/s) documented for the built-in suite: 32K -> 1800s, 64K -> 2400s, 96K -> 3600s.",
+    "Cost: a scored round takes ~4 min at the box's current speeds (~4x the built-in suite). Every case is probed every round regardless of scored/weight - those fields change scoring, not runtime. Trim cases from this file to cut runtime."
+  ],
+  "cases": [
+    {
+      "name": "warmup",
+      "prompt": { "kind": "single", "prompt": "[warmup {nonce}] Reply with exactly one word: ready." },
+      "max_tokens": 64,
+      "scored": false,
+      "warmup": true
+    },
+    {
+      "name": "short_qa",
+      "prompt": { "kind": "single", "prompt": "[qa {nonce}] A CI build fails only on Windows but passes on Linux. In one sentence, what do you check first?" },
+      "max_tokens": 300,
+      "quick_anchor": true,
+      "weight": 0.5
+    },
+    {
+      "name": "completion",
+      "prompt": { "kind": "single", "prompt": "[completion {nonce}] Continue this log excerpt in the same style for about six more lines:\n2026-12-19T23:31:02Z INFO  model reload started (ncmoe=16)\n2026-12-19T23:31:02Z INFO  weights loading from cache" },
+      "max_tokens": 500,
+      "weight": 0.4
+    },
+    {
+      "name": "ctx3k",
+      "prompt": { "kind": "long", "records": 93, "question": "List the nodes that received moves, then say in one sentence which node got the most." },
+      "max_tokens": 500,
+      "weight": 0.3
+    },
+    {
+      "name": "ctx32k",
+      "prompt": { "kind": "long", "records": 949, "question": "Summarize the retry pattern in three sentences." },
+      "max_tokens": 400,
+      "timeout": 1800,
+      "prefill_anchor": true,
+      "weight": 4.0
+    },
+    {
+      "name": "ctx64k",
+      "prompt": { "kind": "long", "records": 1843, "question": "Summarize the retry pattern in three sentences." },
+      "max_tokens": 400,
+      "timeout": 2400,
+      "weight": 2.4
+    },
+    {
+      "name": "ctx64k_longgen",
+      "prompt": { "kind": "long", "records": 1843, "question": "Write an exhaustive post-mortem of the scheduler's behavior in this log: every node, the jobs it received, retry counts, and latency outliers. Be thorough." },
+      "max_tokens": 2000,
+      "timeout": 2400,
+      "weight": 1.4
+    },
+    {
+      "name": "ctx96k",
+      "prompt": { "kind": "long", "records": 2730, "question": "Summarize the retry pattern in three sentences." },
+      "max_tokens": 400,
+      "timeout": 3600,
+      "weight": 1.0
+    }
+  ]
+}

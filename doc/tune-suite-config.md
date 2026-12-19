@@ -30,7 +30,8 @@ file so a deployment can reshape the workload without a rebuild.
       "prompt": { "kind": "long", "records": 600, "question": "Summarize the log." },
       "max_tokens": 256,
       "timeout": 1800,
-      "prefill_anchor": true
+      "prefill_anchor": true,
+      "weight": 2.0
     }
   ]
 }
@@ -55,6 +56,21 @@ file so a deployment can reshape the workload without a rebuild.
 | `warmup`       | bool     | `false` | Run once before the scored rounds, unscored (mmap/page-fault warm-up). |
 | `prefill_anchor` | bool   | `false` | The case whose row supplies prefill + TTFT for scoring. At most one case may claim it; default is the first scored non-warm-up case. A `--cold` run replaces the anchor with the cold probe's row when it yields a prefill. |
 | `quick_anchor` | bool     | `false` | The case the quick pruning gate samples. At most one may claim it; default is the first scored non-warm-up case. |
+| `weight`       | number   | `1.0`   | Relative weight of this case's decode in the scored aggregate (see below). `0` = the case still runs and reports, but never moves the score. Negative or non-finite weights are a hard error. |
+
+### Scoring aggregation
+
+`decode` is the **weighted mean** of the per-case decode means,
+Σ(wᵢ·meanᵢ)/Σwᵢ over the scored non-warm-up cases — the weights need not sum
+to 1.0 (only ratios matter); a zero total falls back to the plain mean. The
+reported decode CI95 becomes the weighted combination of the per-case CIs
+(var = Σ(wᵢ/Σw)²·σᵢ²/nᵢ, CI = 1.96·√var); the adaptive-rounds stop rule and
+`decode_sd` stay pooled over all scored rows. Every trial keeps its per-case
+breakdown (name, weight, mean, sd, n, and the case's last prompt-processing
+prefill/TTFT row) in the run JSON (`per_case` / `base_per_case`) and the tune
+archive, so a ranking gap can be traced to the cases that produce it.
+`prefill`/`ttft` still come from the single anchor case (or the `--cold`
+probe), unchanged.
 
 ### Prompt kinds
 
@@ -77,8 +93,10 @@ never overwrite a real anchor measurement.
 - duplicate case names
 - more than one case claiming `prefill_anchor` (or `quick_anchor`)
 - a warm-up case claiming either anchor role
+- a case weight that is negative or non-finite
 - an empty chat `messages` array
 - no scored non-warm-up case (nothing would be measured)
+- scored cases whose weights sum to zero (nothing would be scored)
 
 ## Built-in suite (the default, byte-identical to the historical probes)
 
@@ -102,3 +120,22 @@ never overwrite a real anchor measurement.
 - Round order zig-zags: even rounds run cases forward, odd rounds reversed, so a
   monotonic drift (thermal soak) cancels within a suite rather than landing on
   whichever case runs late.
+- `--confirm [CYCLES]`: after the search converges, re-measures the top two
+  candidates with this same suite in interleaved cycles (arm order alternates
+  each cycle: best-first, then runner-up-first; bare `--confirm` = 3 cycles).
+  Reports paired per-cycle decode diffs with mean ± CI95 and an arm-CI-overlap
+  verdict — the A/B protocol that settled the 2026-12-19 rankings, built in.
+  Confirmation arms are full suite runs (not quick-gate samples), so budget two
+  extra model loads plus one suite pass per cycle.
+
+## Example: distribution-driven suite
+
+[`suite-agent-distribution.json`](suite-agent-distribution.json) reshapes the
+suite around a measured traffic distribution (88.2% of 4703 real requests ran
+at ≥32K context; p50 = 64022 tokens): `short_qa` / `completion` / `ctx3k` /
+`ctx32k` / `ctx64k` / `ctx64k_longgen` / `ctx96k` with per-case weights
+proportional to the context buckets, anchors placed for cheap gating (~3s
+quick anchor, ~25s prefill anchor), and long-case record counts calibrated
+against the box tokenizer (all four scales within ±0.4% of target). Its
+`notes` block documents the derivation, the n_ctx budget, and the timeout
+rationale — read it before reusing the weights on another machine.

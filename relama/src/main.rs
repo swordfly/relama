@@ -110,6 +110,8 @@ async fn run(args: Vec<String>) -> Result<()> {
             suite,
             cold,
             ci_target,
+            confirm,
+            vram_margin,
         }) => {
             return tune::run_tune(
                 &config_path,
@@ -125,6 +127,8 @@ async fn run(args: Vec<String>) -> Result<()> {
                     suite,
                     cold,
                     ci_target,
+                    confirm,
+                    vram_margin,
                 },
             )
             .await;
@@ -153,8 +157,15 @@ async fn run(args: Vec<String>) -> Result<()> {
                 }
             };
         }
-        Some(Command::Precheck { model, knobs }) => {
-            return tune::run_precheck(&config_path, &model, &knobs).await;
+        Some(Command::Precheck {
+            model,
+            knobs,
+            vram_margin,
+        }) => {
+            return tune::run_precheck(&config_path, &model, &knobs, vram_margin).await;
+        }
+        Some(Command::History { model, knob }) => {
+            return tune::run_history(&config_path, &model, knob.as_deref());
         }
         None => {}
     }
@@ -475,6 +486,18 @@ enum Command {
         /// this relative target (default 0 = fixed --reps; e.g. 0.05 = ±5% CI)
         #[arg(long = "ci-target", value_name = "RATIO", default_value_t = 0.0)]
         ci_target: f64,
+
+        /// After the search, re-measure the best combo and the runner-up in
+        /// interleaved cycles (arm order alternates each cycle) and report the
+        /// paired diff — a ranking only counts when it survives re-measurement.
+        /// Bare `--confirm` = 3 cycles; `--confirm 5` = 5 cycles
+        #[arg(long, value_name = "CYCLES", default_missing_value = "3", num_args = 0..=1)]
+        confirm: Option<usize>,
+
+        /// VRAM guard band: a peak within this many MiB of the card limit counts
+        /// as "at the wall" (default 256)
+        #[arg(long = "vram-margin", value_name = "MIB", default_value_t = tune::VRAM_WALL_MARGIN_MIB)]
+        vram_margin: u64,
     },
 
     /// Restore a model's launch command to what it was before the last tuner apply
@@ -495,6 +518,22 @@ enum Command {
         /// Explicit knob search space, repeatable (same syntax as tune: --tune ncmoe=16,18,20)
         #[arg(long = "tune", value_name = "FLAG=VALUES")]
         knobs: Vec<String>,
+
+        /// VRAM guard band in MiB (same as tune's --vram-margin, default 256)
+        #[arg(long = "vram-margin", value_name = "MIB", default_value_t = tune::VRAM_WALL_MARGIN_MIB)]
+        vram_margin: u64,
+    },
+
+    /// Cross-round tuning history for one model, read from the measurement archive
+    /// (relama-archive.jsonl): per-parameter-combo summaries with dates, plus — with
+    /// --knob — single-knob comparisons across dates so a direction needs ≥2 reproductions
+    History {
+        /// Model id (the key under models: in the yaml)
+        model: String,
+
+        /// Single-knob cross-date comparison for this knob (e.g. --knob ncmoe)
+        #[arg(long, value_name = "NAME")]
+        knob: Option<String>,
     },
 }
 
@@ -629,6 +668,10 @@ mod tests {
             "--cold",
             "--ci-target",
             "0.05",
+            "--confirm",
+            "5",
+            "--vram-margin",
+            "512",
         ]);
         match c.command {
             Some(Command::Tune {
@@ -643,6 +686,8 @@ mod tests {
                 suite,
                 cold,
                 ci_target,
+                confirm,
+                vram_margin,
             }) => {
                 assert_eq!(model, "qwen3");
                 assert_eq!((trials, reps), (5, 1));
@@ -653,7 +698,15 @@ mod tests {
                 assert_eq!(suite.as_deref(), Some("suite.json"));
                 assert!(cold);
                 assert!((ci_target - 0.05).abs() < 1e-12);
+                assert_eq!(confirm, Some(5));
+                assert_eq!(vram_margin, 512);
             }
+            _ => panic!("expected the Tune subcommand"),
+        }
+        // bare --confirm takes its default cycle count
+        let c = cli(&["tune", "m", "--confirm"]);
+        match c.command {
+            Some(Command::Tune { confirm, .. }) => assert_eq!(confirm, Some(3)),
             _ => panic!("expected the Tune subcommand"),
         }
         // defaults
@@ -670,6 +723,8 @@ mod tests {
                 suite,
                 cold,
                 ci_target,
+                confirm,
+                vram_margin,
                 ..
             }) => {
                 assert_eq!((trials, reps), (12, 2));
@@ -678,6 +733,8 @@ mod tests {
                 assert!(profile.is_none());
                 assert!(suite.is_none() && !cold);
                 assert_eq!(ci_target, 0.0);
+                assert!(confirm.is_none());
+                assert_eq!(vram_margin, 256);
             }
             _ => panic!("expected the Tune subcommand"),
         }
@@ -701,10 +758,21 @@ mod tests {
     fn precheck_subcommand_parsed() {
         let c = cli(&["precheck", "qwen4", "--tune", "ncmoe=16,18,20"]);
         match c.command {
-            Some(Command::Precheck { model, knobs }) => {
+            Some(Command::Precheck {
+                model,
+                knobs,
+                vram_margin,
+            }) => {
                 assert_eq!(model, "qwen4");
                 assert_eq!(knobs, vec!["ncmoe=16,18,20".to_string()]);
+                assert_eq!(vram_margin, 256);
             }
+            _ => panic!("expected the Precheck subcommand"),
+        }
+        // a custom guard band flows through
+        let c = cli(&["precheck", "qwen4", "--vram-margin", "384"]);
+        match c.command {
+            Some(Command::Precheck { vram_margin, .. }) => assert_eq!(vram_margin, 384),
             _ => panic!("expected the Precheck subcommand"),
         }
         // knobs are optional (falls back to the cmd's neighbor values)
@@ -712,6 +780,24 @@ mod tests {
         match c.command {
             Some(Command::Precheck { knobs, .. }) => assert!(knobs.is_empty()),
             _ => panic!("expected the Precheck subcommand"),
+        }
+    }
+
+    #[test]
+    fn history_subcommand_parsed() {
+        let c = cli(&["history", "qwen4", "--knob", "ncmoe"]);
+        match c.command {
+            Some(Command::History { model, knob }) => {
+                assert_eq!(model, "qwen4");
+                assert_eq!(knob.as_deref(), Some("ncmoe"));
+            }
+            _ => panic!("expected the History subcommand"),
+        }
+        // --knob is optional
+        let c = cli(&["history", "qwen4"]);
+        match c.command {
+            Some(Command::History { knob, .. }) => assert!(knob.is_none()),
+            _ => panic!("expected the History subcommand"),
         }
     }
 

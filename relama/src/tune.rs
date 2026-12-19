@@ -103,6 +103,12 @@ pub struct TuneArgs {
     /// --ci-target: adaptive-rounds target for the relative decode CI95 (0.0 = off,
     /// fixed --reps rounds as before)
     pub ci_target: f64,
+    /// --confirm [CYCLES]: after the search, re-measure the best and the runner-up
+    /// combo in interleaved cycles (arm order alternates) and report the paired diff.
+    /// None = off; Some(n) = n cycles (3 when the flag carries no number)
+    pub confirm: Option<usize>,
+    /// --vram-margin: MiB guard band under the card limit (VRAM_WALL_MARGIN_MIB default)
+    pub vram_margin: u64,
 }
 
 /// Workload profile (P5): which half of the score curve matters for this model's
@@ -203,8 +209,9 @@ const BAD_SCORE: f64 = 0.01;
 const COOLDOWN: Duration = Duration::from_secs(5);
 /// Gap between the two baseline runs (the first is discarded as warm-up)
 const BASE_WARMUP_GAP: Duration = Duration::from_secs(15);
-/// VRAM guard: peak within this many MiB of the card limit → "at the wall", eliminated
-const VRAM_WALL_MARGIN_MIB: u64 = 256;
+/// VRAM guard default: peak within this many MiB of the card limit → "at the wall",
+/// eliminated. Overridable with --vram-margin (tune and precheck).
+pub const VRAM_WALL_MARGIN_MIB: u64 = 256;
 /// Line count of the log ring buffer (its tail is printed on failure to aid diagnosis)
 const LOG_TAIL_CAP: usize = 200;
 /// Quick-gate probe cap: the pruning path samples the quick-anchor case at most
@@ -350,6 +357,11 @@ pub struct CaseSpec {
     /// case. At most one may claim it.
     #[serde(default)]
     pub quick_anchor: bool,
+    /// Relative weight of this case's decode in the scored aggregate: the pooled
+    /// decode is the weighted mean of per-case means (Σ wᵢ·meanᵢ / Σ wᵢ). 0 = the
+    /// case still runs and reports, but never moves the score. Default 1.0.
+    #[serde(default = "case_defaults::weight")]
+    pub weight: f64,
 }
 
 mod case_defaults {
@@ -361,6 +373,9 @@ mod case_defaults {
     }
     pub fn timeout() -> u64 {
         600
+    }
+    pub fn weight() -> f64 {
+        1.0
     }
 }
 
@@ -404,6 +419,7 @@ pub struct PreparedCase {
     pub warmup: bool,
     pub prefill_anchor: bool,
     pub quick_anchor: bool,
+    pub weight: f64,
 }
 
 /// One suite run's materialized cases plus the optional cold probe case
@@ -424,6 +440,7 @@ impl SuiteConfig {
             cases: vec![
                 CaseSpec {
                     name: "warmup".to_string(),
+                    weight: 1.0,
                     prompt: CasePrompt::Single {
                         prompt: CODE_PROMPT.to_string(),
                     },
@@ -436,6 +453,7 @@ impl SuiteConfig {
                 },
                 CaseSpec {
                     name: "short-512".to_string(),
+                    weight: 1.0,
                     prompt: CasePrompt::Single {
                         prompt: CODE_PROMPT.to_string(),
                     },
@@ -448,6 +466,7 @@ impl SuiteConfig {
                 },
                 CaseSpec {
                     name: "short-1024".to_string(),
+                    weight: 1.0,
                     prompt: CasePrompt::Single {
                         prompt: CODE_PROMPT.to_string(),
                     },
@@ -460,6 +479,7 @@ impl SuiteConfig {
                 },
                 CaseSpec {
                     name: "long-32k".to_string(),
+                    weight: 1.0,
                     prompt: CasePrompt::Long {
                         records: 1200,
                         question: CODE_PROMPT.to_string(),
@@ -476,6 +496,7 @@ impl SuiteConfig {
                 },
                 CaseSpec {
                     name: "chat-8k".to_string(),
+                    weight: 1.0,
                     prompt: CasePrompt::Chat {
                         system: builtin_chat_system(),
                         turns: 340,
@@ -558,6 +579,13 @@ Answer in one short paragraph."
                     c.name
                 );
             }
+            if !c.weight.is_finite() || c.weight < 0.0 {
+                bail!(
+                    "suite config: case '{}' weight {} is not a finite non-negative number",
+                    c.name,
+                    c.weight
+                );
+            }
             if let CasePrompt::Chat { messages, .. } = &c.prompt {
                 if messages.is_empty() {
                     bail!("suite config: chat case '{}' has no messages", c.name);
@@ -572,6 +600,14 @@ Answer in one short paragraph."
         }
         if cases.iter().all(|c| !c.scored || c.warmup) {
             bail!("suite config: no scored non-warm-up case — nothing would be measured");
+        }
+        let scored_weight: f64 = cases
+            .iter()
+            .filter(|c| c.scored && !c.warmup)
+            .map(|c| c.weight)
+            .sum();
+        if scored_weight <= 0.0 {
+            bail!("suite config: scored cases' weights sum to zero — nothing would be scored");
         }
         Ok(())
     }
@@ -602,6 +638,7 @@ Answer in one short paragraph."
                 warmup: c.warmup,
                 prefill_anchor: c.prefill_anchor,
                 quick_anchor: c.quick_anchor,
+                weight: c.weight,
             });
         }
         // Anchor defaults: the first scored non-warm-up case serves both roles when
@@ -624,6 +661,7 @@ Answer in one short paragraph."
                 warmup: false,
                 prefill_anchor: false,
                 quick_anchor: false,
+                weight: 1.0,
             })
         } else {
             None
@@ -647,16 +685,34 @@ struct ProbeRow {
     ptok: u64,
 }
 
+/// One scored case's decode numbers inside a suite run — the per-case breakdown
+/// that lands in the report, the run JSON and the archive
+#[derive(Debug, Clone, PartialEq)]
+struct CaseMetrics {
+    name: String,
+    /// Weight this case carries in the pooled decode
+    weight: f64,
+    /// Mean decode of this case's valid rows
+    decode: f64,
+    /// Sample sd of this case's rows (0.0 when a single row)
+    decode_sd: f64,
+    decode_n: usize,
+    /// Prefill/TTFT of the case's last row that processed a prompt (None when no
+    /// row did — later identical-prompt reps are prefix-cache hits)
+    prefill: Option<f64>,
+    ttft: Option<f64>,
+}
+
 /// Aggregated result of one probe round
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Suite {
     decode: f64,
     prefill: f64,
     /// First-token latency on the anchor row (the prefill-anchor case; 0.0 =
     /// unavailable, treated as a neutral 1.0 ratio when scoring)
     ttft: f64,
-    /// Sample standard deviation of the scored decode values across reps
-    /// (0.0 when fewer than 2 reps — a single sample carries no spread)
+    /// Pooled sample sd of all scored decode rows (spread reference; the CI is
+    /// computed from [`Suite::per_case`] when present)
     decode_sd: f64,
     /// Number of scored decode samples behind decode / decode_sd
     decode_n: usize,
@@ -664,12 +720,32 @@ struct Suite {
     ptok_dropped: usize,
     /// True when prefill/ttft came from the cold first-request probe (--cold)
     cold: bool,
+    /// One entry per scored non-warm-up case that produced valid decode rows,
+    /// in suite order. decode is the weighted mean of these entries' decodes.
+    per_case: Vec<CaseMetrics>,
 }
 
 impl Suite {
-    /// 95% confidence half-width of the decode mean: 1.96·σ/√n — the significance
-    /// rule the Python bench tool used to call non-overlapping CIs. 0.0 without samples.
+    /// 95% confidence half-width of the decode mean. With a per-case breakdown:
+    /// var = Σ (wᵢ/Σw)²·σᵢ²/nᵢ over the weighted mean, CI = 1.96·√var. Without
+    /// one: the pooled 1.96·σ/√n — the significance rule the Python bench tool
+    /// used to call non-overlapping CIs. 0.0 without samples.
     fn decode_ci95(&self) -> f64 {
+        if !self.per_case.is_empty() {
+            let wsum: f64 = self.per_case.iter().map(|c| c.weight).sum();
+            if wsum > 0.0 {
+                let var: f64 = self
+                    .per_case
+                    .iter()
+                    .filter(|c| c.decode_n > 0)
+                    .map(|c| {
+                        let r = c.weight / wsum;
+                        r * r * c.decode_sd * c.decode_sd / (c.decode_n as f64)
+                    })
+                    .sum();
+                return 1.96 * var.sqrt();
+            }
+        }
         if self.decode_n == 0 {
             0.0
         } else {
@@ -980,9 +1056,48 @@ async fn run_suite(
     if scored_decode.is_empty() {
         bail!("all probes failed (no valid decode)");
     }
-    // Aggregate: decode = mean of the scored rows (with spread for CI95); prefill and
-    // ttft come from the cold probe's row when cold mode produced one, else the anchor
-    let (decode, decode_sd) = mean_sd(&scored_decode);
+    // Per-case breakdown: one entry per scored non-warm-up case with valid rows,
+    // in suite order. Prefill/TTFT per case = its last row that processed a prompt.
+    let mut per_case: Vec<CaseMetrics> = Vec::new();
+    for c in mat.cases.iter().filter(|c| c.scored && !c.warmup) {
+        let vals: Vec<f64> = collected
+            .iter()
+            .filter(|(n, _, _)| n == &c.name)
+            .filter_map(|(_, r, _)| r.decode)
+            .collect();
+        if vals.is_empty() {
+            continue;
+        }
+        let (mean, sd) = mean_sd(&vals);
+        let last = collected
+            .iter()
+            .filter(|(n, _, _)| n == &c.name)
+            .rev()
+            .find(|(_, r, _)| r.prefill.is_some())
+            .map(|(_, r, _)| (r.prefill, r.ttft));
+        per_case.push(CaseMetrics {
+            name: c.name.clone(),
+            weight: c.weight,
+            decode: mean,
+            decode_sd: sd,
+            decode_n: vals.len(),
+            prefill: last.map(|(p, _)| p.unwrap_or(0.0)),
+            ttft: last.map(|(_, t)| t.unwrap_or(0.0)),
+        });
+    }
+    if per_case.is_empty() {
+        bail!("all probes failed (no valid decode)");
+    }
+    // Aggregate: decode = weighted mean of the per-case means (weights sum to 0 →
+    // plain mean); decode_sd stays pooled as the spread reference; prefill and ttft
+    // come from the cold probe's row when cold mode produced one, else the anchor
+    let wsum: f64 = per_case.iter().map(|c| c.weight).sum();
+    let decode = if wsum > 0.0 {
+        per_case.iter().map(|c| c.weight * c.decode).sum::<f64>() / wsum
+    } else {
+        per_case.iter().map(|c| c.decode).sum::<f64>() / (per_case.len() as f64)
+    };
+    let (_, decode_sd) = mean_sd(&scored_decode);
     let (prefill, ttft, cold) = match cold_row {
         Some(r) => (r.prefill.unwrap_or(0.0), r.ttft.unwrap_or(0.0), true),
         None => (
@@ -999,6 +1114,7 @@ async fn run_suite(
         decode_n: scored_decode.len(),
         ptok_dropped: dropped,
         cold,
+        per_case,
     })
 }
 
@@ -1066,6 +1182,17 @@ async fn run_quick_gate(
             decode_n: samples.len(),
             ptok_dropped: 0,
             cold: false,
+            // Single-entry breakdown so the gate's Suite keeps the same shape as a
+            // full run's (CI formula reduces to 1.96·σ/√n either way)
+            per_case: vec![CaseMetrics {
+                name: anchor.name.clone(),
+                weight: anchor.weight,
+                decode,
+                decode_sd,
+                decode_n: samples.len(),
+                prefill: last.prefill,
+                ttft: last.ttft,
+            }],
         },
         pruned,
     ))
@@ -1349,6 +1476,10 @@ struct TrialResult {
     suite: Suite,
     load_wall_secs: f64,
     peak_mib: u64,
+    /// Ambient GPU memory used right before this trial spawned (None without
+    /// nvidia-smi). `peak − idle` is the trial's incremental footprint; the raw
+    /// peak alone carries whatever was resident before it.
+    idle_mib: Option<u64>,
     pruned: bool,
     /// Canary outputs at temp 0 (P4); empty = no quality evidence (pruned or canary failure)
     canary: Vec<String>,
@@ -1370,6 +1501,11 @@ async fn run_trial(
 ) -> Result<TrialResult> {
     let t_load = std::time::Instant::now();
     let (prog, args) = prepare_tokens(cmd_raw, port)?;
+    // Idle baseline before the spawn: peak alone conflates ambient residency with
+    // the trial's own footprint (see TrialResult::idle_mib)
+    let idle_mib = crate::manager::query_nvidia_smi()
+        .await
+        .and_then(|g| g.mem_used_mb);
     let mut trial = match Trial::start(&prog, &args, port, health_timeout).await {
         Ok(t) => t,
         Err(e) => {
@@ -1413,6 +1549,7 @@ async fn run_trial(
         suite,
         load_wall_secs: t_load.elapsed().as_secs_f64(),
         peak_mib,
+        idle_mib,
         pruned,
         canary,
         // The log ring survives stop(); the reader task ends when the pipes close
@@ -1666,6 +1803,8 @@ struct Precheck {
     info: GgufInfo,
     calib: Calibration,
     gpu_total: u64,
+    /// VRAM guard band under the card limit (--vram-margin)
+    margin: u64,
 }
 
 /// Outcome of one search round. consumed=false → no trial slot was used (dedup or
@@ -1692,6 +1831,8 @@ struct Search {
     /// Measurement settings (suite definition, cold mode, CI target) for every trial
     plan: MeasurePlan,
     gpu_total: Option<u64>,
+    /// VRAM guard band under the card limit (--vram-margin)
+    vram_margin: u64,
     health_timeout: u64,
     reps: usize,
     port_start: u16,
@@ -1784,7 +1925,8 @@ impl Search {
                 None,
                 self.gpu_total,
                 Some(&format!(
-                    "pre-check: predicted peak {predicted} MiB within {VRAM_WALL_MARGIN_MIB} MiB of the wall; not spawned"
+                    "pre-check: predicted peak {predicted} MiB within {} MiB of the wall; not spawned",
+                    self.vram_margin
                 )),
             );
             self.records.push(serde_json::json!({
@@ -1867,7 +2009,7 @@ impl Search {
                     feasible: true,
                 }
             }
-            Ok(tr) if at_vram_wall(tr.peak_mib, self.gpu_total) => {
+            Ok(tr) if at_vram_wall(tr.peak_mib, self.gpu_total, self.vram_margin) => {
                 println!(
                     "✗ peak VRAM {} MiB at the wall (limit {} MiB); scored as a loss",
                     tr.peak_mib,
@@ -1884,7 +2026,7 @@ impl Search {
                     Some(&format!(
                         "vram wall: peak {} MiB within {} MiB of {} MiB total",
                         tr.peak_mib,
-                        VRAM_WALL_MARGIN_MIB,
+                        self.vram_margin,
                         self.gpu_total.unwrap_or(0)
                     )),
                 );
@@ -2155,13 +2297,13 @@ async fn ncmoe_scan(s: &mut Search, knob: &Knob, base_combo: &[(String, String)]
     let gpu_total = s.gpu_total.unwrap_or(0);
     let baseline_fits = s
         .predict_only(base_combo)
-        .map(|p| p + VRAM_WALL_MARGIN_MIB < gpu_total)
+        .map(|p| p + s.vram_margin < gpu_total)
         .unwrap_or(false);
     // Predicted boundary: smallest value whose predicted peak stays under the wall
     let boundary = if baseline_fits {
         vals.iter().position(|v| {
             s.predict_only(&mk(*v))
-                .map(|p| p + VRAM_WALL_MARGIN_MIB < gpu_total)
+                .map(|p| p + s.vram_margin < gpu_total)
                 .unwrap_or(false)
         })
     } else {
@@ -2311,6 +2453,7 @@ async fn build_precheck(
     model_id: &str,
     model_path: &str,
     gpu_total: Option<u64>,
+    margin: u64,
 ) -> Option<Precheck> {
     let gpu_total = gpu_total?;
     let info = tuner::parse_gguf(model_path).ok()?;
@@ -2320,6 +2463,7 @@ async fn build_precheck(
         info,
         calib,
         gpu_total,
+        margin,
     })
 }
 
@@ -2349,7 +2493,7 @@ fn precheck_ok(
         return true;
     }
     match calibration::predict_peak_mib(&pc.info, &params, &pc.calib) {
-        Some(peak) => peak + VRAM_WALL_MARGIN_MIB < pc.gpu_total,
+        Some(peak) => peak + pc.margin < pc.gpu_total,
         None => true,
     }
 }
@@ -2364,8 +2508,8 @@ fn now_unix() -> u64 {
 }
 
 /// VRAM guard: peak within the margin of the card limit counts as "at the wall". Without nvidia-smi the guard is inert.
-fn at_vram_wall(peak_mib: u64, total_mib: Option<u64>) -> bool {
-    total_mib.is_some_and(|t| peak_mib + VRAM_WALL_MARGIN_MIB >= t)
+fn at_vram_wall(peak_mib: u64, total_mib: Option<u64>, margin_mib: u64) -> bool {
+    total_mib.is_some_and(|t| peak_mib + margin_mib >= t)
 }
 
 /// Current value of each knob in the baseline cmd → the baseline parameter combo (for the control round). None if any is missing.
@@ -2400,6 +2544,205 @@ fn apply_combo(cmd_raw: &str, combo: &[(String, String)]) -> String {
     tokens.join(" ")
 }
 
+/// Optional interleaved confirmation (--confirm): re-measure the best combo and the
+/// runner-up (highest-scoring "ok" record with a different combo) in alternating
+/// cycles, swapping arm order each cycle so thermal/drift effects hit both arms
+/// equally. A ranking only counts when it survives interleaved re-measurement on
+/// the same day. Returns JSON for the run record; None when there is nothing to
+/// confirm or fewer than 2 cycles completed per arm.
+async fn run_confirm(s: &Search, cycles: usize) -> Option<serde_json::Value> {
+    let (best_score, best_combo, _) = s.best.as_ref()?;
+    let mut ranked: Vec<(f64, Vec<(String, String)>)> = Vec::new();
+    for r in &s.records {
+        if r["outcome"] != "ok" {
+            continue;
+        }
+        let Some(obj) = r["params"].as_object() else {
+            continue;
+        };
+        let mut combo: Vec<(String, String)> = obj
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+            .collect();
+        combo.sort();
+        ranked.push((r["score"].as_f64().unwrap_or(BAD_SCORE), combo));
+    }
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let Some((_, runner)) = ranked.iter().find(|(_, c)| c != best_combo) else {
+        println!("\n[confirm] no runner-up combo to confirm against — skipping");
+        return None;
+    };
+    let label = |c: &[(String, String)]| {
+        c.iter()
+            .map(|(a, b)| format!("{a}={b}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let best_label = label(best_combo);
+    let runner_label = label(runner);
+    println!(
+        "\n[confirm] best ({best_label}, score {best_score:.3}) vs runner-up ({runner_label}) — {cycles} interleaved cycles, each cycle = 2 full suite runs, arm order alternates"
+    );
+    let mut a_vals: Vec<f64> = Vec::new(); // best
+    let mut b_vals: Vec<f64> = Vec::new(); // runner-up
+    for cycle in 1..=cycles {
+        let mut aborted = false;
+        let arms: Vec<(&str, &[(String, String)])> = if cycle % 2 == 1 {
+            vec![
+                ("best", best_combo.as_slice()),
+                ("runner-up", runner.as_slice()),
+            ]
+        } else {
+            vec![
+                ("runner-up", runner.as_slice()),
+                ("best", best_combo.as_slice()),
+            ]
+        };
+        for (name, combo) in arms {
+            let combo_label = label(combo);
+            print!("[confirm {cycle}/{cycles}] {name} ({combo_label}) ... ");
+            std::io::Write::flush(&mut std::io::stdout()).ok();
+            let trial_cmd = apply_combo(&s.cmd_raw, combo);
+            let port = match alloc_free_port(s.port_start) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("✗ no free port: {e:#}");
+                    aborted = true;
+                    break;
+                }
+            };
+            match run_trial(
+                &trial_cmd,
+                port,
+                s.health_timeout,
+                s.reps,
+                None,
+                s.base.decode,
+                &s.plan,
+            )
+            .await
+            {
+                Ok(tr) => {
+                    println!(
+                        "✓ decode {:.1} t/s (peak {} MiB)",
+                        tr.suite.decode, tr.peak_mib
+                    );
+                    record_trial(
+                        &s.config_path,
+                        &s.model,
+                        &trial_cmd,
+                        archive::Outcome::Ok,
+                        Some(&tr),
+                        None,
+                        s.gpu_total,
+                        Some(&format!("confirm cycle {cycle}/{cycles} arm {name}")),
+                    );
+                    if name == "best" {
+                        a_vals.push(tr.suite.decode);
+                    } else {
+                        b_vals.push(tr.suite.decode);
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    println!(
+                        "✗ failed: {}",
+                        msg.lines().next().unwrap_or("unknown error")
+                    );
+                    aborted = true;
+                    break;
+                }
+            }
+            // Inter-arm cooldown against thermal throttling (mirrors the search loop)
+            if !aborted {
+                tokio::time::sleep(COOLDOWN).await;
+            }
+        }
+        if aborted {
+            println!("[confirm] stopping early — reporting the completed cycles");
+            break;
+        }
+    }
+    let n = a_vals.len().min(b_vals.len());
+    if n < 2 {
+        println!("[confirm] fewer than 2 completed cycles per arm — no comparison");
+        return None;
+    }
+    let (a_mean, a_sd) = mean_sd(&a_vals[..n]);
+    let (b_mean, b_sd) = mean_sd(&b_vals[..n]);
+    let a_ci = 1.96 * a_sd / (n as f64).sqrt();
+    let b_ci = 1.96 * b_sd / (n as f64).sqrt();
+    let diffs: Vec<f64> = a_vals[..n]
+        .iter()
+        .zip(&b_vals[..n])
+        .filter(|(_, b)| **b > 0.0)
+        .map(|(a, b)| (a - b) / b * 100.0)
+        .collect();
+    let (d_mean, d_sd) = mean_sd(&diffs);
+    let d_ci = if diffs.len() >= 2 {
+        1.96 * d_sd / (diffs.len() as f64).sqrt()
+    } else {
+        0.0
+    };
+    let overlap = a_mean - a_ci < b_mean + b_ci && b_mean - b_ci < a_mean + a_ci;
+    let decisive = d_mean.abs() > d_ci;
+    for (i, (a, b)) in a_vals[..n].iter().zip(&b_vals[..n]).enumerate() {
+        let d = if *b > 0.0 { (a - b) / b * 100.0 } else { 0.0 };
+        println!(
+            "[confirm] cycle {}: best={a:.1}  runner-up={b:.1}  ({d:+.1}%)",
+            i + 1
+        );
+    }
+    println!(
+        "[confirm] means (n={n}): best={a_mean:.1} ±{a_ci:.1}  runner-up={b_mean:.1} ±{b_ci:.1} t/s"
+    );
+    println!("[confirm] paired diff (best vs runner-up): {d_mean:+.1}% ±{d_ci:.1} CI95");
+    let verdict = if !overlap {
+        "arm CIs do not overlap — the ranking holds"
+    } else if decisive {
+        "best leads on average (paired CI excludes 0) but the arm CIs overlap — probable, not settled"
+    } else {
+        "inconclusive — arm CIs overlap and the paired diff CI spans 0"
+    };
+    println!("[confirm] verdict: {verdict}");
+    let r1 = |v: f64| (v * 10.0).round() / 10.0;
+    Some(serde_json::json!({
+        "cycles_requested": cycles,
+        "cycles_completed": n,
+        "best": {
+            "params": best_combo,
+            "decode_per_cycle": a_vals[..n].iter().map(|v| r1(*v)).collect::<Vec<_>>(),
+            "decode_mean": r1(a_mean),
+            "decode_ci95": r1(a_ci),
+        },
+        "runner_up": {
+            "params": runner,
+            "decode_per_cycle": b_vals[..n].iter().map(|v| r1(*v)).collect::<Vec<_>>(),
+            "decode_mean": r1(b_mean),
+            "decode_ci95": r1(b_ci),
+        },
+        "paired_diff_pct": {
+            "per_cycle": diffs.iter().map(|v| r1(*v)).collect::<Vec<_>>(),
+            "mean": r1(d_mean),
+            "ci95": r1(d_ci),
+        },
+        "arm_ci_overlap": overlap,
+        "verdict": verdict,
+    }))
+}
+
+/// One per-case entry as a JSON object (run JSON's best.per_case / base_per_case)
+fn case_metrics_json(c: &CaseMetrics) -> serde_json::Value {
+    serde_json::json!({
+        "name": c.name,
+        "weight": c.weight,
+        "decode_tps": (c.decode * 10.0).round() / 10.0,
+        "decode_sd": (c.decode_sd * 10.0).round() / 10.0,
+        "decode_n": c.decode_n,
+        "prefill_tps": c.prefill.map(|p| (p * 10.0).round() / 10.0),
+    })
+}
+
 /// One tuning round → archive event (append-only JSONL; the P1 measured-data layer).
 /// `tr` is None for rounds that never produced a TrialResult (start/probe failure);
 /// `quality` is the canary consistency vs the baseline outputs (P4), None when unmeasured.
@@ -2422,6 +2765,20 @@ fn record_trial(
             prefill_tps: Some(t.suite.prefill),
             quality_consistency: quality,
             draft_accept: t.draft_accept,
+            idle_vram_mib: t.idle_mib,
+            per_case: t
+                .suite
+                .per_case
+                .iter()
+                .map(|c| archive::CaseMeasured {
+                    name: c.name.clone(),
+                    weight: c.weight,
+                    decode_tps: c.decode,
+                    decode_sd: c.decode_sd,
+                    decode_n: c.decode_n,
+                    prefill_tps: c.prefill,
+                })
+                .collect(),
         },
         None => archive::Measured::default(),
     };
@@ -2609,13 +2966,17 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     } else {
         String::new()
     };
+    let base_net = base
+        .idle_mib
+        .map(|i| format!(", net {} MiB", base.peak_mib.saturating_sub(i)))
+        .unwrap_or_default();
     println!(
-        "done ({:.0}s) decode={:.1}{base_ci} t/s  prefill={:.0} t/s  ttft={:.1}s  peak VRAM={} MiB\n",
+        "done ({:.0}s) decode={:.1}{base_ci} t/s  prefill={:.0} t/s  ttft={:.1}s  peak VRAM={} MiB{base_net}\n",
         base.load_wall_secs, base.suite.decode, base.suite.prefill, base.suite.ttft, base.peak_mib
     );
 
     if let Some(t) = gpu_total {
-        if at_vram_wall(base.peak_mib, Some(t)) {
+        if at_vram_wall(base.peak_mib, Some(t), args.vram_margin) {
             println!(
                 "[guard] ⚠ baseline peak VRAM is already at the wall ({} / {t} MiB)",
                 base.peak_mib
@@ -2627,7 +2988,14 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     // monotonic scan, then coordinate descent in leverage order. Skipped rounds
     // (predicted over the wall) do not consume trial budget. The pre-check reads
     // the archive after the baseline ran, so the ran-proof covers the baseline.
-    let precheck = build_precheck(config_path, &args.model, &model_path, gpu_total).await;
+    let precheck = build_precheck(
+        config_path,
+        &args.model,
+        &model_path,
+        gpu_total,
+        args.vram_margin,
+    )
+    .await;
     let base_decode = base.suite.decode;
     let base_prefill = base.suite.prefill;
     let base_peak = base.peak_mib;
@@ -2639,10 +3007,11 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         config_path: config_path.to_string(),
         model: args.model.clone(),
         cmd_raw: cmd_raw.clone(),
-        base: base.suite,
+        base: base.suite.clone(),
         weights,
         plan: plan.clone(),
         gpu_total,
+        vram_margin: args.vram_margin,
         health_timeout,
         reps: args.reps,
         port_start: args.port_start,
@@ -2696,6 +3065,16 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     // best point found so far; sweeps repeat while a sweep improves it.
     descent(&mut search, &knobs).await?;
 
+    // 4d) Optional interleaved confirmation (--confirm): re-measure the best combo
+    // and the runner-up in alternating cycles. The 2026-12-19 lesson — a ranking
+    // only counts when it survives interleaved re-measurement on the same day.
+    // Runs after the search so the search budget is untouched; each cycle-arm is
+    // one full suite run.
+    let confirm = match args.confirm {
+        Some(cycles) => run_confirm(&search, cycles.max(1)).await,
+        None => None,
+    };
+
     // 5) Summary: persist regardless of a winner (failure records help debugging)
     let (n_ok, n_bad, n_pruned, n_wall, n_drift, n_ctrl, n_skip) = {
         let ok = search
@@ -2744,11 +3123,15 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         "cold": args.cold,
         "suite": args.suite,
         "ci_target": args.ci_target,
+        "vram_margin": args.vram_margin,
+        "confirm": confirm,
         "base_cmd": cmd_raw,
         "base_decode_tps": (base_decode * 10.0).round() / 10.0,
         "base_prefill_tps": (base_prefill * 10.0).round() / 10.0,
         "base_ttft_secs": (base.suite.ttft * 10.0).round() / 10.0,
         "base_peak_mem_mb": base_peak,
+        "base_idle_mem_mb": base.idle_mib,
+        "base_per_case": base.suite.per_case.iter().map(case_metrics_json).collect::<Vec<_>>(),
         "base_warmup": serde_json::json!({"decode_tps": (warm.suite.decode * 10.0).round() / 10.0, "prefill_tps": (warm.suite.prefill * 10.0).round() / 10.0, "peak_mem_mb": warm.peak_mib}),
         "gpu_total_mem_mb": gpu_total,
         "drift": search.drift,
@@ -2763,6 +3146,9 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
             "cold_anchor": tr.suite.cold,
             "draft_accept": tr.draft_accept,
             "peak_mem_mb": tr.peak_mib,
+            "idle_mem_mb": tr.idle_mib,
+            "net_mem_mb": tr.idle_mib.map(|i| tr.peak_mib.saturating_sub(i)),
+            "per_case": tr.suite.per_case.iter().map(case_metrics_json).collect::<Vec<_>>(),
             "consistency": canary_consistency(&tr.canary, &search.base_outputs),
         })),
     });
@@ -2797,8 +3183,12 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     } else {
         String::new()
     };
+    let best_net = best_tr
+        .idle_mib
+        .map(|i| format!(" (net {} MiB)", best_tr.peak_mib.saturating_sub(i)))
+        .unwrap_or_default();
     println!(
-        "best      : score={best_score:.3}  {}  decode {:.1}{best_ci} t/s ({:.2}x)  prefill {:.0} t/s ({:.2}x)  ttft {:.1}s ({:.2}x)  peak VRAM={} MiB",
+        "best      : score={best_score:.3}  {}  decode {:.1}{best_ci} t/s ({:.2}x)  prefill {:.0} t/s ({:.2}x)  ttft {:.1}s ({:.2}x)  peak VRAM={} MiB{best_net}",
         best_combo.iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join(" "),
         best_tr.suite.decode,
         best_tr.suite.decode / base_decode,
@@ -2808,6 +3198,30 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
         best_ttft_ratio,
         best_tr.peak_mib,
     );
+
+    // Per-case decode breakdown: best vs baseline, so a pooled win that hides a
+    // per-case loss (or the reverse) is visible without opening the JSON
+    if !best_tr.suite.per_case.is_empty() {
+        println!("\nper-case decode (best vs baseline):");
+        for bc in &best_tr.suite.per_case {
+            match base.suite.per_case.iter().find(|c| c.name == bc.name) {
+                Some(base_c) if base_c.decode > 0.0 => println!(
+                    "  {:<12} w={:<4.1} best {:>7.1} (n={:>2})   base {:>7.1} (n={:>2})   {:.2}x",
+                    bc.name,
+                    bc.weight,
+                    bc.decode,
+                    bc.decode_n,
+                    base_c.decode,
+                    base_c.decode_n,
+                    bc.decode / base_c.decode
+                ),
+                _ => println!(
+                    "  {:<12} w={:<4.1} best {:>7.1} (n={:>2})   base      —",
+                    bc.name, bc.weight, bc.decode, bc.decode_n
+                ),
+            }
+        }
+    }
 
     // 6) Build the new cmd (same application as every trial round; ${PORT} etc. stay untouched) and print it
     let new_tokens = tuner::tokenize_cmd(&apply_combo(&cmd_raw, &best_combo));
@@ -2859,7 +3273,12 @@ pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
 /// separately from the prediction, so a wrong direction is visible: a candidate
 /// must show "ran-proof" only when the archive holds a config at least as
 /// VRAM-demanding (ran_ncmoe ≤ candidate ncmoe).
-pub async fn run_precheck(config_path: &str, model: &str, knobs_spec: &[String]) -> Result<()> {
+pub async fn run_precheck(
+    config_path: &str,
+    model: &str,
+    knobs_spec: &[String],
+    vram_margin: u64,
+) -> Result<()> {
     let cfg = Config::load(config_path)?;
     let cmd_raw = tuner::model_cmd(&cfg, model)?.to_string();
     let model_path = tuner::extract_model_path(&cmd_raw)
@@ -2906,7 +3325,15 @@ pub async fn run_precheck(config_path: &str, model: &str, knobs_spec: &[String])
             .join("  ")
     );
 
-    let pc = match build_precheck(config_path, model, &model_path, Some(gpu_total)).await {
+    let pc = match build_precheck(
+        config_path,
+        model,
+        &model_path,
+        Some(gpu_total),
+        vram_margin,
+    )
+    .await
+    {
         Some(pc) => pc,
         None => {
             println!("[relama precheck] pre-check INERT (GGUF parse failed) — nothing to verify");
@@ -2946,8 +3373,10 @@ pub async fn run_precheck(config_path: &str, model: &str, knobs_spec: &[String])
         }
     }
 
-    let wall = gpu_total.saturating_sub(VRAM_WALL_MARGIN_MIB);
-    println!("\n[relama precheck] verdict per candidate (wall = gpu_total − {VRAM_WALL_MARGIN_MIB} MiB margin):");
+    let wall = gpu_total.saturating_sub(vram_margin);
+    println!(
+        "\n[relama precheck] verdict per candidate (wall = gpu_total − {vram_margin} MiB margin):"
+    );
     for (label, combo) in &combos {
         // Overlay combo values on the baseline params — the same overlay precheck_ok uses
         let mut params = base_params.clone();
@@ -2968,7 +3397,7 @@ pub async fn run_precheck(config_path: &str, model: &str, knobs_spec: &[String])
                 "ran-proof: archive ran a ≥-demanding config on {}",
                 crate::slog::utc_date(at)
             ),
-            (None, Some(p)) if p + VRAM_WALL_MARGIN_MIB < gpu_total => {
+            (None, Some(p)) if p + vram_margin < gpu_total => {
                 format!("predicted {p} MiB < wall {wall} MiB")
             }
             (None, Some(p)) => {
@@ -2977,6 +3406,184 @@ pub async fn run_precheck(config_path: &str, model: &str, knobs_spec: &[String])
             (None, None) => "no prediction (no -c) → pass through".to_string(),
         };
         println!("  {} {label:<24} {why}", if ok { "✓" } else { "✗" });
+    }
+    Ok(())
+}
+
+// ───────────────────────── Cross-round history (`relama history`) ─────────────────────────
+
+/// `relama history <model> [--knob ncmoe]`: cross-round view over the measurement
+/// archive (relama-archive.jsonl next to the config). Groups every trial event by
+/// parameter fingerprint and prints each group's measurements with dates; with
+/// --knob, compares combos that differ in exactly that knob, per date — so a
+/// direction only counts when it reproduces across ≥2 dates (the 2026-12-19
+/// discipline: single-round margins under ~5% flipped between rounds).
+pub fn run_history(config_path: &str, model: &str, knob: Option<&str>) -> Result<()> {
+    let events: Vec<archive::ArchiveEvent> = archive::load_events(config_path)
+        .into_iter()
+        .filter(|e| e.kind == archive::EventKind::Trial && e.model == model)
+        .collect();
+    if events.is_empty() {
+        println!("no archived tune trials for '{model}' (relama-archive.jsonl next to the config)");
+        return Ok(());
+    }
+    // Group by parameter fingerprint; groups in first-seen (oldest-first) order
+    let mut groups: Vec<(&str, Vec<&archive::ArchiveEvent>)> = Vec::new();
+    for e in &events {
+        match groups.iter_mut().find(|(h, _)| *h == e.hash) {
+            Some(g) => g.1.push(e),
+            None => groups.push((e.hash.as_str(), vec![e])),
+        }
+    }
+    println!(
+        "[relama history] model '{model}': {} archived trials in {} parameter combos",
+        events.len(),
+        groups.len()
+    );
+    println!("\ncombos (decode pooled over all valid events in the group):");
+    for (_, evs) in &groups {
+        let params: Vec<String> = evs[0]
+            .params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let ok: Vec<f64> = evs
+            .iter()
+            .filter(|e| e.outcome == archive::Outcome::Ok)
+            .filter_map(|e| e.measured.decode_tps)
+            .collect();
+        let prefills: Vec<f64> = evs
+            .iter()
+            .filter(|e| e.outcome == archive::Outcome::Ok)
+            .filter_map(|e| e.measured.prefill_tps)
+            .collect();
+        let peaks: Vec<u64> = evs
+            .iter()
+            .filter_map(|e| e.measured.peak_vram_mib)
+            .collect();
+        let (mean, sd) = mean_sd(&ok);
+        let ci = if ok.len() >= 2 {
+            1.96 * sd / (ok.len() as f64).sqrt()
+        } else {
+            0.0
+        };
+        let (pmean, _) = mean_sd(&prefills);
+        let mut dates: Vec<String> = evs.iter().map(|e| crate::slog::utc_date(e.at)).collect();
+        dates.sort();
+        dates.dedup();
+        println!(
+            "  [{}] n={}  dates={}",
+            params.join(" "),
+            evs.len(),
+            dates.join(",")
+        );
+        if ok.is_empty() {
+            println!("      no valid decode (all events failed)");
+        } else {
+            println!(
+                "      decode {mean:.1} ±{ci:.1} t/s (n={})  prefill {}  peak {} MiB",
+                ok.len(),
+                if prefills.is_empty() {
+                    "—".to_string()
+                } else {
+                    format!("{pmean:.0} t/s")
+                },
+                peaks
+                    .iter()
+                    .max()
+                    .map_or_else(|| "—".to_string(), |p| format!("{p}"))
+            );
+        }
+    }
+    let Some(knob) = knob else {
+        println!(
+            "\nhint: add --knob <name> (e.g. --knob ncmoe) for a single-knob cross-date comparison"
+        );
+        return Ok(());
+    };
+    println!(
+        "\nsingle-knob comparison '{knob}' (combos differing in exactly this knob, per date):"
+    );
+    // (other params) → knob value → date → mean decode over that day's valid events
+    type ValueDates = BTreeMap<String, f64>; // knob value → date → mean decode
+    let mut by_other: BTreeMap<Vec<(String, String)>, BTreeMap<String, ValueDates>> =
+        BTreeMap::new();
+    for e in &events {
+        if e.outcome != archive::Outcome::Ok {
+            continue;
+        }
+        let Some(d) = e.measured.decode_tps else {
+            continue;
+        };
+        let Some(val) = e.params.get(knob) else {
+            continue;
+        };
+        let day = by_other
+            .entry(
+                e.params
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != knob)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+            .or_default();
+        day.entry(val.clone())
+            .or_default()
+            .entry(crate::slog::utc_date(e.at))
+            .and_modify(|m| *m = (*m + d) / 2.0)
+            .or_insert(d);
+    }
+    let mut found = false;
+    for (other, values) in &by_other {
+        if values.len() < 2 {
+            continue;
+        }
+        found = true;
+        let other_s: Vec<String> = other.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        println!("  other params: [{}]", other_s.join(" "));
+        let mut names: Vec<&String> = values.keys().collect();
+        names.sort_by(|a, b| {
+            a.parse::<i64>()
+                .ok()
+                .cmp(&b.parse::<i64>().ok())
+                .then_with(|| a.cmp(b))
+        });
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                let (a, b) = (names[i], names[j]);
+                let mut shared = 0;
+                let mut wins_a = 0;
+                let mut rel_sum = 0.0;
+                for (date, ma) in &values[a] {
+                    if let Some(mb) = values[b].get(date) {
+                        shared += 1;
+                        if ma > mb {
+                            wins_a += 1;
+                        }
+                        if *mb > 0.0 {
+                            rel_sum += (ma - mb) / mb * 100.0;
+                        }
+                    }
+                }
+                if shared == 0 {
+                    continue;
+                }
+                let mean_rel = rel_sum / shared as f64;
+                let tag = if shared >= 2 && (wins_a == shared || wins_a == 0) {
+                    format!(" — consistent on all {shared} shared dates")
+                } else if shared >= 2 {
+                    format!(" — mixed across {shared} shared dates")
+                } else {
+                    " — single shared date, not yet reproduced".to_string()
+                };
+                println!(
+                    "    {a} vs {b}: {a} faster on {wins_a}/{shared} dates, mean {mean_rel:+.1}%{tag}"
+                );
+            }
+        }
+    }
+    if !found {
+        println!("  no two combos differ only in '{knob}' — nothing to compare");
     }
     Ok(())
 }
@@ -3057,6 +3664,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         let s = Suite {
             decode: 100.0,
@@ -3066,6 +3674,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         // balanced (historical default, no ttft weight): 0.6 × (100/50) + 0.4 × (1000/2000) = 1.4
         assert!((s.score(&base, &Weights::from_profile(Profile::Balanced)) - 1.4).abs() < 1e-9);
@@ -3087,6 +3696,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         let s = Suite {
             decode: 100.0,
@@ -3096,6 +3706,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         // both sides unmeasured → neutral 1.0: 0.5×1 + 0.5×2 = 1.5
         assert!((s.score(&base, &Weights::from_profile(Profile::Interactive)) - 1.5).abs() < 1e-9);
@@ -3108,6 +3719,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         let s2 = Suite {
             decode: 100.0,
@@ -3117,6 +3729,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         assert!(
             (s2.score(&base2, &Weights::from_profile(Profile::Interactive)) - 1.5).abs() < 1e-9
@@ -3130,6 +3743,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         assert!(
             (s3.score(&base2, &Weights::from_profile(Profile::Interactive)) - 3.0).abs() < 1e-9
@@ -3156,6 +3770,7 @@ mod tests {
             decode_n: 4,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         assert!((s.decode_ci95() - 0.98).abs() < 1e-9);
         // no samples → neutral 0.0, never a division by zero
@@ -3167,6 +3782,7 @@ mod tests {
             decode_n: 0,
             ptok_dropped: 0,
             cold: false,
+            per_case: Vec::new(),
         };
         assert_eq!(s0.decode_ci95(), 0.0);
     }
@@ -3678,6 +4294,7 @@ mod tests {
                 decode_n: 0,
                 ptok_dropped: 0,
                 cold: false,
+                per_case: Vec::new(),
             },
             weights: Weights::from_profile(Profile::Balanced),
             plan: MeasurePlan {
@@ -3686,6 +4303,7 @@ mod tests {
                 ci_target: 0.0,
             },
             gpu_total: Some(gpu_total),
+            vram_margin: VRAM_WALL_MARGIN_MIB,
             health_timeout: 60,
             reps: 3,
             port_start: 18081,
@@ -3694,6 +4312,7 @@ mod tests {
                 info: info(),
                 calib,
                 gpu_total,
+                margin: VRAM_WALL_MARGIN_MIB,
             }),
             base_params: archive::param_map(cmd),
             tried: BTreeSet::new(),
@@ -3803,9 +4422,11 @@ mod tests {
 
     #[test]
     fn vram_wall_guard() {
-        assert!(at_vram_wall(16120, Some(16376))); // margin exactly 256 → at the wall
-        assert!(!at_vram_wall(15979, Some(16376))); // margin 397 → safe
-        assert!(!at_vram_wall(99999, None)); // no nvidia-smi → inert
+        assert!(at_vram_wall(16120, Some(16376), 256)); // margin exactly 256 → at the wall
+        assert!(!at_vram_wall(15979, Some(16376), 256)); // margin 397 → safe
+        assert!(!at_vram_wall(99999, None, 256)); // no nvidia-smi → inert
+                                                  // a wider guard band flips the boundary
+        assert!(at_vram_wall(15979, Some(16376), 512)); // margin 397 < 512 → at the wall
     }
 
     #[test]
