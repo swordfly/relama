@@ -96,6 +96,9 @@ pub struct Model {
     pub state: Mutex<ModelState>,
     pub port: Mutex<Option<u16>>,
     child: Mutex<Option<Child>>,
+    /// (cmd, env) the current process was spawned with — reconcile_config_drift compares
+    /// this against the live config to catch a running process holding stale parameters
+    spawn_params: Mutex<Option<(String, Vec<String>)>>,
     expected_stop: AtomicBool,
     pub started_at: Mutex<Option<Instant>>,
     pub last_error: Mutex<Option<String>>,
@@ -114,6 +117,7 @@ impl Model {
             state: Mutex::new(ModelState::Stopped),
             port: Mutex::new(None),
             child: Mutex::new(None),
+            spawn_params: Mutex::new(None),
             expected_stop: AtomicBool::new(false),
             started_at: Mutex::new(None),
             last_error: Mutex::new(None),
@@ -272,6 +276,12 @@ impl Manager {
             *m.state.lock().unwrap() = ModelState::Failed;
             return Err("cmd parse failed".into());
         }
+        // record what this process actually runs with: reconcile_config_drift compares
+        // this against the live config and restarts models whose parameters went stale
+        *m.spawn_params.lock().unwrap() = Some((
+            cmd_raw.clone(),
+            mc.as_ref().map(|c| c.env.clone()).unwrap_or_default(),
+        ));
 
         let t_spawn = Instant::now();
 
@@ -330,6 +340,14 @@ impl Manager {
         let deadline = tokio::time::Instant::now() + timeout;
         let url = format!("http://127.0.0.1:{port}/health");
         loop {
+            // a concurrent stop (apply_config stopping a cmd-changed model, or an explicit
+            // stop) sets expected_stop and reaps the child: abort here instead of polling a
+            // dead port until the health timeout — stop_inner already left the model
+            // Stopped, and marking it Failed would clobber that while holding switch_lock
+            // for the whole timeout. The next request starts it with the current config.
+            if m.expected_stop.load(Ordering::Relaxed) {
+                return Err(self.abort_superseded(&m).await);
+            }
             if tokio::time::Instant::now() >= deadline {
                 self.stop_inner(&m).await;
                 let msg = oom_self_heal(
@@ -368,6 +386,12 @@ impl Manager {
             }
         }
 
+        // final guard before committing Running: a stop that landed during the last health
+        // probe must not be clobbered back to Running — that would leave a "Running" model
+        // whose process stop_inner already killed.
+        if m.expected_stop.load(Ordering::Relaxed) {
+            return Err(self.abort_superseded(&m).await);
+        }
         *m.state.lock().unwrap() = ModelState::Running;
         *m.started_at.lock().unwrap() = Some(Instant::now());
         *m.load_secs.lock().unwrap() = Some(t_spawn.elapsed().as_secs_f64());
@@ -397,6 +421,19 @@ impl Manager {
         };
         *self.active.write().unwrap() = Some(act);
         Ok(())
+    }
+
+    /// Abort an in-progress start after a concurrent stop: reap the child (it may still be
+    /// held if the stop landed before the spawn), leave the model Stopped as stop_inner set
+    /// it — never Failed — and return the message to log and hand back as the start error.
+    async fn abort_superseded(&self, m: &Arc<Model>) -> String {
+        self.stop_inner(m).await;
+        let msg = format!(
+            "{} start superseded by a concurrent stop; the next request will load the current config",
+            m.id
+        );
+        m.push_log(format!("[relama] {msg}"));
+        msg
     }
 
     fn spawn_log_reader<R>(&self, m: &Arc<Model>, r: R, prefix: &'static str, cfg_path: String)
@@ -693,10 +730,15 @@ impl Manager {
                 }
             }
         }
-        // models with a changed cmd: if running, the old process still runs the old cmd → stop it; the next request starts it with the new cmd
+        // models with a changed cmd: the process still runs the old cmd → stop it, so the
+        // next request loads the new one. The guard matches the removed-model loop above:
+        // a Starting model must be stopped too, or it finishes loading with the old params
+        // and keeps running them (a config switch racing an in-flight start would otherwise
+        // leave a stale process alive). start_locked aborts promptly on the expected_stop
+        // flag (see the health-loop guard), so stopping mid-start is cheap.
         for id in &cmd_changed {
             if let Some(m) = self.get(id) {
-                if m.get_state() == ModelState::Running {
+                if m.get_state() != ModelState::Stopped {
                     self.stop_inner(&m).await;
                 }
             }
@@ -737,13 +779,17 @@ impl Manager {
 /// dead or CUDA broken) is noticed proactively instead of failing every client request. After
 /// 3 consecutive failed probes the model is reaped (marked Failed, active cleared) and the next
 /// request starts it fresh. A passing probe, a model switch, or a non-Running state resets the
-/// strike count; Starting is left to start_locked's own health polling.
+/// strike count; Starting is left to start_locked's own health polling. Each tick also runs the
+/// config-drift backstop (reconcile_config_drift) over every model, active or not.
 pub async fn health_watch_loop(mgr: Arc<Manager>) {
     const STRIKES: u32 = 3;
     let mut strikes: u32 = 0;
     let mut watched = String::new();
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
+        // config-drift backstop: checks every model, not just the active one, and runs
+        // even when nothing is active
+        reconcile_config_drift(&mgr).await;
         let Some(act) = mgr.active_info() else {
             strikes = 0;
             watched.clear();
@@ -784,6 +830,54 @@ pub async fn health_watch_loop(mgr: Arc<Manager>) {
         ));
         mgr.reap_active(&act.id, &reason).await;
     }
+}
+
+/// Do the model's recorded spawn (cmd, env) differ from its current config entry?
+/// Never spawned (None) → no drift; a model missing from cfg (removed) is the removal
+/// loop in apply_config's case, not drift.
+fn params_drifted(m: &Model, mc: &ModelCfg) -> bool {
+    m.spawn_params
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(cmd, env)| *cmd != mc.cmd || *env != mc.env)
+}
+
+/// Config-drift backstop, run from health_watch_loop every tick: a Running model whose
+/// recorded spawn params no longer match the live config gets restarted so it picks up
+/// the current cmd/env. apply_config stops models whose cmd changed, but a stop racing an
+/// in-flight start can miss — the old process finishes loading and is marked Running with
+/// stale params — and this pass catches that plus any other path that leaves a process
+/// running parameters the config no longer describes. Only Running models are considered:
+/// a Starting model reads cmd from cfg at spawn time, and if cfg moved mid-start the next
+/// tick catches it once it reaches Running. Returns the ids acted on (the restart itself
+/// may still fail — e.g. the new params don't fit VRAM — which is logged, not returned).
+pub async fn reconcile_config_drift(mgr: &Manager) -> Vec<String> {
+    let cfg = mgr.cfg();
+    let mut acted = Vec::new();
+    for m in mgr.model_list() {
+        if m.get_state() != ModelState::Running {
+            continue;
+        }
+        let Some(mc) = cfg.models.get(&m.id) else {
+            continue;
+        };
+        if !params_drifted(&m, mc) {
+            continue;
+        }
+        crate::slog::out(format!(
+            "[relama] model {} is running with stale params (config drifted); restarting to apply the current cmd/env",
+            m.id
+        ));
+        m.push_log(
+            "[relama] config drift detected — restarting with the current cmd/env".to_string(),
+        );
+        acted.push(m.id.clone());
+        if let Err(e) = mgr.restart(&m.id).await {
+            crate::slog::err(format!("[relama] drift restart failed for {}: {e}", m.id));
+        }
+    }
+    acted
 }
 
 /// Kill leftover llama-server.exe processes (Windows only; a no-op elsewhere).
@@ -1182,6 +1276,12 @@ mod tests {
         Manager::new(cfg, "test.yaml".to_string()).unwrap()
     }
 
+    fn mgr_with_cmd(cmd: &str) -> Manager {
+        let cfg: Config =
+            serde_yaml::from_str(&format!("models:\n  qwen4:\n    cmd: {cmd}\n")).unwrap();
+        Manager::new(cfg, "test.yaml".to_string()).unwrap()
+    }
+
     #[test]
     fn note_response_reaps_after_three_consecutive_5xx() {
         let m = test_manager();
@@ -1218,5 +1318,151 @@ mod tests {
             assert!(!m.note_response("qwen4", 503));
             assert!(!m.note_response("qwen4", 400));
         }
+    }
+
+    // --- apply_config: cmd change must stop non-Stopped models (A) ---
+
+    #[tokio::test]
+    async fn apply_config_stops_non_stopped_models_on_cmd_change() {
+        // Starting and Running both get stopped: a Starting model left alone would finish
+        // loading with the old params and keep running them.
+        for state in [ModelState::Starting, ModelState::Running] {
+            let mgr = mgr_with_cmd("llama-server -m old.gguf");
+            let m = mgr.get("qwen4").unwrap();
+            *m.state.lock().unwrap() = state;
+            let mut new_cfg = mgr.cfg();
+            new_cfg.models.get_mut("qwen4").unwrap().cmd = "llama-server -m new.gguf".into();
+            let msg = mgr.apply_config(new_cfg).await;
+            assert!(msg.contains("cmd changed"), "report the change: {msg}");
+            assert_eq!(
+                m.get_state(),
+                ModelState::Stopped,
+                "{state:?} model must be stopped on cmd change"
+            );
+            assert!(m.expected_stop.load(Ordering::Relaxed));
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_config_leaves_stopped_models_alone_on_cmd_change() {
+        let mgr = mgr_with_cmd("llama-server -m old.gguf");
+        let m = mgr.get("qwen4").unwrap();
+        // state stays Stopped (Model::new default)
+        let mut new_cfg = mgr.cfg();
+        new_cfg.models.get_mut("qwen4").unwrap().cmd = "llama-server -m new.gguf".into();
+        let msg = mgr.apply_config(new_cfg).await;
+        assert!(msg.contains("cmd changed"));
+        assert_eq!(m.get_state(), ModelState::Stopped);
+        assert!(
+            !m.expected_stop.load(Ordering::Relaxed),
+            "a stopped model needs no stop call"
+        );
+    }
+
+    // --- start_locked: a stop racing the start aborts without Failed (A) ---
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_locked_aborts_when_a_stop_races_the_start() {
+        let mgr = Arc::new(mgr_with_cmd("sleep 30"));
+        let m = mgr.get("qwen4").unwrap();
+        let handle = tokio::spawn({
+            let mgr = mgr.clone();
+            let m = m.clone();
+            async move { mgr.start_locked(m).await }
+        });
+        // wait until the child is spawned and the health loop is polling
+        for _ in 0..200 {
+            if m.child.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            m.child.lock().unwrap().is_some(),
+            "the process should have spawned"
+        );
+        assert_eq!(m.get_state(), ModelState::Starting);
+        assert_eq!(
+            m.spawn_params.lock().unwrap().as_ref().map(|s| s.0.clone()),
+            Some("sleep 30".to_string()),
+            "the spawn params must be recorded for the drift backstop"
+        );
+        // the race: a concurrent stop (config change / explicit stop) lands mid-start
+        mgr.stop_inner(&m).await;
+        // the health loop must notice the flag promptly — not wait out the health timeout.
+        // Two layers: the timeout (no elapsed) and the join (the task must not panic);
+        // the inner Result is start_locked's own return value.
+        let joined = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("start_locked should abort promptly after the stop");
+        let res = joined.expect("the start task should not panic");
+        assert!(
+            res.is_err(),
+            "the superseded start must return Err, got {res:?}"
+        );
+        assert_eq!(
+            m.get_state(),
+            ModelState::Stopped,
+            "the abort must leave Stopped, not Failed"
+        );
+        assert!(
+            m.child.lock().unwrap().is_none(),
+            "the spawned process must be reaped"
+        );
+        assert!(m.expected_stop.load(Ordering::Relaxed));
+    }
+
+    // --- reconcile_config_drift: backstop against stale running params (C) ---
+
+    #[test]
+    fn params_drift_compares_cmd_and_env() {
+        let mc: ModelCfg = serde_yaml::from_str("cmd: llama-server -m a.gguf\n").unwrap();
+        let m = Model::new("qwen4", &mc);
+        assert!(!params_drifted(&m, &mc), "never spawned → no drift");
+        *m.spawn_params.lock().unwrap() = Some((mc.cmd.clone(), mc.env.clone()));
+        assert!(!params_drifted(&m, &mc), "identical params → no drift");
+        let mut cmd_changed = mc.clone();
+        cmd_changed.cmd = "llama-server -m b.gguf".into();
+        assert!(
+            params_drifted(&m, &cmd_changed),
+            "cmd drift must be detected"
+        );
+        let mut env_changed = mc.clone();
+        env_changed.env = vec!["GGUF=x".to_string()];
+        assert!(
+            params_drifted(&m, &env_changed),
+            "env drift must be detected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_config_drift_restarts_a_stale_running_model() {
+        let mgr = Arc::new(mgr_with_cmd("sleep 30"));
+        let m = mgr.get("qwen4").unwrap();
+        // simulate the race apply_config can miss: the process is Running with old params
+        // while the config already says something else (cfg written directly, no apply_config)
+        *m.spawn_params.lock().unwrap() = Some(("sleep 30".to_string(), vec![]));
+        *m.state.lock().unwrap() = ModelState::Running;
+        let mut new_cfg = mgr.cfg();
+        new_cfg.models.get_mut("qwen4").unwrap().cmd = "true".into();
+        *mgr.cfg.write().unwrap() = new_cfg;
+
+        let acted = reconcile_config_drift(&mgr).await;
+        assert_eq!(
+            acted,
+            vec!["qwen4".to_string()],
+            "the stale model must be acted on"
+        );
+        assert_eq!(
+            m.spawn_params.lock().unwrap().as_ref().map(|s| s.0.clone()),
+            Some("true".to_string()),
+            "the restart must record the new params"
+        );
+        // `true` exits immediately, so the restart ends Failed — but the drift is gone and
+        // no stale process may remain Running
+        assert!(!params_drifted(&m, mgr.cfg().models.get("qwen4").unwrap()));
+        assert_ne!(m.get_state(), ModelState::Running);
     }
 }
