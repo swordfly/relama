@@ -28,7 +28,8 @@
 //!    the CPU) while feasibility falls with it, so the optimum is the smallest
 //!    ncmoe that still runs. With a calibrated estimate the boundary is predicted
 //!    and confirmed by 2-3 probes; without one, a binary search over the values
-//!    (~log2 probes) finds it.
+//!    (~log2 probes) finds it. A ±1 refinement chain then walks below the smallest
+//!    feasible probed value, so the coarse grid's stride never hides the optimum.
 //! ③ Coordinate descent — the remaining knobs are swept in leverage order
 //!    (ncmoe > ub > spec-draft-n-max > ctk/ctv > -t > ngl > b/moe-cache-mib/
 //!    spec-type) from the best point found so far.
@@ -2128,7 +2129,11 @@ fn ordered_choices(k: &Knob, cur: Option<&str>) -> Vec<String> {
 /// Phase ②: ncmoe monotonic scan. Decode speed rises as ncmoe falls (fewer experts
 /// on the CPU) while feasibility falls with it, so the optimum is the smallest ncmoe
 /// that still runs. With a trusted prediction the boundary is probed directly (2-3
-/// probes); otherwise a binary search over the values (~log2 probes) finds it.
+/// probes); otherwise a binary search over the values (~log2 probes) finds it. Both
+/// paths settle on the smallest feasible *grid* value, then a ±1 refinement chain
+/// walks below it — the coarse auto grid (±4/±8) can straddle the true boundary by
+/// several integers (the isolation benchmark found ncmoe=14 where the auto grid
+/// around 16 held only {8,12,16,20,24}).
 async fn ncmoe_scan(s: &mut Search, knob: &Knob, base_combo: &[(String, String)]) -> Result<()> {
     let mut vals: Vec<i64> = knob.choices.iter().filter_map(|c| c.parse().ok()).collect();
     vals.sort_unstable();
@@ -2162,43 +2167,65 @@ async fn ncmoe_scan(s: &mut Search, knob: &Knob, base_combo: &[(String, String)]
     } else {
         None
     };
-    match boundary {
+    // Smallest feasible value probed on the grid (None when nothing was feasible)
+    let settled: Option<i64> = match boundary {
         Some(b) => {
             // probe the predicted boundary; if it runs, step down while it keeps running
             if s.run(mk(vals[b]), false).await?.feasible {
+                let mut feas = b;
                 let mut i = b;
                 while i > 0 && s.round < s.budget {
                     i -= 1;
                     if !s.run(mk(vals[i]), false).await?.feasible {
                         break;
                     }
+                    feas = i;
                 }
+                Some(vals[feas])
             } else {
                 // prediction said it fits but it didn't → binary search from scratch
-                binary_scan(s, &vals, &mk).await?;
+                binary_scan(s, &vals, &mk).await?
             }
         }
         // No trusted prediction → binary search by measurement. (A trusted prediction
         // with no feasible boundary means every candidate is predicted over the wall —
         // nothing worth probing.)
-        None if !baseline_fits || !s.precheck.is_some() => {
-            binary_scan(s, &vals, &mk).await?;
+        None if !baseline_fits || !s.precheck.is_some() => binary_scan(s, &vals, &mk).await?,
+        None => None,
+    };
+    // ±1 refinement: step one below the smallest feasible probed value while it keeps
+    // running; the first miss ends the chain (feasibility is monotonic in ncmoe, so
+    // everything below an infeasible value is infeasible too). No refinement upward —
+    // monotonicity already makes every value above the boundary feasible, and larger
+    // ncmoe is slower, so +1 probes would add cost, not information. Dedup hits and
+    // pre-check skips end the chain like infeasibility.
+    if let Some(mut cur) = settled {
+        while cur > 0 && s.round < s.budget {
+            let res = s.run(mk(cur - 1), false).await?;
+            if !res.consumed || !res.feasible {
+                break;
+            }
+            cur -= 1;
         }
-        None => {}
     }
     Ok(())
 }
 
 /// Binary search for the smallest feasible ncmoe (monotonic: smaller = faster but
-/// heavier). Returns nothing when no value is feasible; the probed-feasible minimum
-/// is tracked by the caller through `best`.
+/// heavier). Returns the smallest feasible *probed* value (None when no probe was
+/// feasible); on a budget cutoff it returns the last feasible probe, never an
+/// unprobed index. The probed-feasible minimum is also tracked by the caller through
+/// `best`.
 async fn binary_scan(
     s: &mut Search,
     vals: &[i64],
     mk: &dyn Fn(i64) -> Vec<(String, String)>,
-) -> Result<()> {
+) -> Result<Option<i64>> {
     let mut lo = 0usize;
     let mut hi = vals.len();
+    // Feasible probes strictly decrease (hi only moves down to a probed-feasible mid),
+    // so the last feasible probe is the smallest one found.
+    let mut feas: Option<i64> = None;
     while lo < hi && s.round < s.budget {
         let mid = (lo + hi) / 2;
         let res = s.run(mk(vals[mid]), false).await?;
@@ -2209,9 +2236,10 @@ async fn binary_scan(
             lo = mid + 1;
         } else {
             hi = mid;
+            feas = Some(vals[mid]);
         }
     }
-    Ok(())
+    Ok(feas)
 }
 
 /// Phase ③: coordinate descent over the remaining knobs in leverage order, from the
