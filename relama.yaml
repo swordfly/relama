@@ -44,6 +44,17 @@ healthCheckTimeout: 180
 # 0 (default) = never auto-unload. Set a value like 300 to unload after 5 idle minutes.
 globalTTL: 0
 
+# Sleep prevention while serving. "off" (default) never touches power settings;
+# "always" holds the machine awake for Relama's whole lifetime; "idle" holds it
+# awake while requests are in flight or arrive, then releases after
+# keepAwakeIdleMinutes of silence and lets the OS standby timer own sleep from
+# then on (a nightly job finishes, the machine eventually sleeps). Tune holds
+# awake for its whole run in any mode except off. Auto-sleep after release needs
+# the OS standby timer to be > 0, e.g. on Windows: powercfg /change standby-timeout-ac 30.
+# Relama never forces sleep itself.
+keepAwake: idle
+keepAwakeIdleMinutes: 30
+
 # Preload models on startup. Relama starts them in order. The last model stays active.
 # This avoids waiting for the first request to load a model.
 hooks:
