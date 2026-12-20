@@ -25,6 +25,15 @@ pub async fn proxy_handler(State(st): State<AppState>, req: axum::extract::Reque
             .into_response();
     }
 
+    // keepAwake idle mode: this request is activity — restart the idle grace clock, and hold
+    // a flight guard until the handler returns (covers hot-swap model loads before the first
+    // byte). UI/dashboard routes (/ping, /metrics, /api/state) are separate routes and are
+    // deliberately NOT counted: a human at the keyboard suppresses the OS idle timer anyway.
+    let _flight = st.awake.as_ref().map(|a| {
+        a.touch();
+        a.guard()
+    });
+
     // GET /v1/models: synthesize the model list (with aliases) instead of passing it to the backend —
     // so clients can discover every switchable model name even when no model is running
     if req.method() == Method::GET && req.uri().path() == "/v1/models" {
@@ -208,11 +217,21 @@ pub async fn proxy_handler(State(st): State<AppState>, req: axum::extract::Reque
         // disable response buffering by intermediate proxies (nginx etc.) so tokens reach the client in real time
         resp_builder = resp_builder.header("X-Accel-Buffering", "no");
     }
-    let body = Body::from_stream(
-        upstream
-            .bytes_stream()
-            .map(|r| r.map_err(std::io::Error::other)),
-    );
+    // the handler returns before axum consumes this stream, so the flight guard above drops
+    // here — restart the grace clock (covers slow first tokens / big prefills) and touch per
+    // chunk so generation keeps the hold until the last byte (cost ~tens of ns per chunk)
+    if let Some(a) = &st.awake {
+        a.touch();
+    }
+    let awake = st.awake.clone();
+    let body = Body::from_stream(upstream.bytes_stream().map(move |r| {
+        if r.is_ok() {
+            if let Some(a) = &awake {
+                a.touch();
+            }
+        }
+        r.map_err(std::io::Error::other)
+    }));
     resp_builder.body(body).unwrap().into_response()
 }
 

@@ -2799,6 +2799,13 @@ fn record_trial(
 
 pub async fn run_tune(config_path: &str, args: &TuneArgs) -> Result<()> {
     let cfg = Config::load(config_path)?;
+    // a tune run is 30+ minutes of continuous measurement; an idle sleep mid-run invalidates
+    // it. Any non-off keepAwake mode holds for the whole run — a tune IS one continuous task
+    // (idle mode would wrongly release mid-tune, since no requests flow during measurement).
+    let _awake = match cfg.keep_awake {
+        crate::config::KeepAwakeMode::Off => None,
+        _ => crate::power::acquire_lifetime(),
+    };
     // Profile resolution (P5): --profile wins, else the model's yaml profile, else
     // balanced. An unknown value is a hard error — a typo must not silently change weights.
     let profile = match args.profile.as_deref().or_else(|| {

@@ -20,6 +20,37 @@ pub struct Config {
     pub models: IndexMap<String, ModelCfg>,
     #[serde(default)]
     pub hooks: Option<Hooks>,
+    /// Sleep-prevention mode (opt-in, default "off"):
+    /// - "off": relama never holds a sleep prevention.
+    /// - "always": idle-sleep prevention held for the process lifetime — insurance against
+    ///   unexpected idle sleep (timer resets, other apps' non-forced requests).
+    /// - "idle": activity-aware — hold while a request is in flight or one arrived within
+    ///   keepAwakeIdleMinutes; release afterwards and let the OS standby timer decide when
+    ///   the machine sleeps (the timer must be > 0 for auto-sleep to happen).
+    /// Manual forced sleeps are never blocked; acquisition failure only warns. Established
+    /// at startup; yaml edits need a restart. See power.rs.
+    #[serde(default)]
+    pub keep_awake: KeepAwakeMode,
+    /// Grace period (minutes) for "idle" mode: release the hold after this long with no
+    /// request in flight and none arrived. Default 30. In-flight requests always hold
+    /// regardless of this value.
+    #[serde(default = "default_keep_awake_idle_minutes")]
+    pub keep_awake_idle_minutes: u64,
+}
+
+/// Values of the yaml `keepAwake` knob (string enum; absent = "off").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum KeepAwakeMode {
+    /// No hold (default) — old configs keep their behavior.
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    /// Hold for the process lifetime.
+    #[serde(rename = "always")]
+    Always,
+    /// Activity-aware hold: release after keepAwakeIdleMinutes without requests.
+    #[serde(rename = "idle")]
+    Idle,
 }
 
 /// The yaml server: section — relama's own settings (precedence: CLI > yaml > built-in defaults,
@@ -49,6 +80,10 @@ pub struct ServerPeek {
 
 fn default_health_timeout() -> u64 {
     120
+}
+
+fn default_keep_awake_idle_minutes() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -293,5 +328,31 @@ mod tests {
         assert_eq!(s.listen.as_deref(), Some("127.0.0.1:9"));
         assert_eq!(s.open_browser, Some(false));
         assert_eq!(s.log_file.as_deref(), Some("x.log"));
+    }
+
+    /// keepAwake knob: absent → Off (old configs keep their behavior); string enum parses;
+    /// bad values are parse errors; idleMinutes defaults to 30 and can be overridden
+    #[test]
+    fn test_keep_awake_knob() {
+        let c: Config = serde_yaml::from_str("models:\n  m:\n    cmd: x\n").unwrap();
+        assert_eq!(c.keep_awake, KeepAwakeMode::Off);
+        assert_eq!(c.keep_awake_idle_minutes, 30);
+        let c: Config =
+            serde_yaml::from_str("keepAwake: always\nmodels:\n  m:\n    cmd: x\n").unwrap();
+        assert_eq!(c.keep_awake, KeepAwakeMode::Always);
+        let c: Config = serde_yaml::from_str(
+            "keepAwake: idle\nkeepAwakeIdleMinutes: 5\nmodels:\n  m:\n    cmd: x\n",
+        )
+        .unwrap();
+        assert_eq!(c.keep_awake, KeepAwakeMode::Idle);
+        assert_eq!(c.keep_awake_idle_minutes, 5);
+        // the knob was never shipped as a bool: old bool/unknown values are parse errors
+        assert!(
+            serde_yaml::from_str::<Config>("keepAwake: true\nmodels:\n  m:\n    cmd: x\n").is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<Config>("keepAwake: bogus\nmodels:\n  m:\n    cmd: x\n")
+                .is_err()
+        );
     }
 }

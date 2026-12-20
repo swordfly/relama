@@ -4,6 +4,7 @@ mod calibration;
 mod config;
 mod manager;
 mod nvml;
+mod power;
 mod proxy;
 mod report;
 mod slog;
@@ -214,6 +215,18 @@ async fn run(args: Vec<String>) -> Result<()> {
     };
 
     let cfg = Config::load(&config_path)?;
+    // sleep prevention (yaml keepAwake: off|always|idle):
+    // - always: hold for the service lifetime
+    // - idle: hold while requests are in flight or recent, release after
+    //   keepAwakeIdleMinutes without requests — the OS standby timer then owns sleep
+    let awake = power::start(cfg.keep_awake, cfg.keep_awake_idle_minutes);
+    let awake_state = match &awake {
+        Some(power::Hold::Idle(st)) => Some(Arc::clone(st)),
+        _ => None,
+    };
+    // the lifetime guard drops when run() returns; the idle state is kept alive by its
+    // watchdog task and AppState; acquisition failures are warn-only
+    let _awake = awake;
     let mgr = Arc::new(Manager::new(cfg, config_path.clone())?);
 
     slog::out(format!("[relama] relama started, args: {args:?}"));
@@ -231,6 +244,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         manager: mgr.clone(),
         listen_addr: listen.clone(),
         config_path: config_path.clone(),
+        awake: awake_state,
     };
 
     let app = Router::new()
