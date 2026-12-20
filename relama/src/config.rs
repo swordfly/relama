@@ -27,6 +27,7 @@ pub struct Config {
     /// - "idle": activity-aware — hold while a request is in flight or one arrived within
     ///   keepAwakeIdleMinutes; release afterwards and let the OS standby timer decide when
     ///   the machine sleeps (the timer must be > 0 for auto-sleep to happen).
+    ///
     /// Manual forced sleeps are never blocked; acquisition failure only warns. Established
     /// at startup; yaml edits need a restart. See power.rs.
     #[serde(default)]
